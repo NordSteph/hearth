@@ -1,0 +1,568 @@
+package hub
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/NordSteph/hearth/internal/adapter"
+	"github.com/NordSteph/hearth/internal/adapter/mock"
+	"github.com/NordSteph/hearth/internal/pairing"
+	"github.com/NordSteph/hearth/internal/store"
+)
+
+// testEnv bundles the hub under test with its dependencies and a live
+// WebSocket endpoint.
+type testEnv struct {
+	hub   *Hub
+	store *store.Store
+	pair  *pairing.Service
+	wsURL string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	st, err := store.New(filepath.Join(t.TempDir(), "hearth-test.db"))
+	if err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+	ps := pairing.New(st)
+	reg := adapter.NewRegistry()
+	reg.Register(mock.New())
+	h := New(HubConfig{Pair: ps, Registry: reg, Store: st})
+	srv := httptest.NewServer(h.Handler())
+	t.Cleanup(srv.Close)
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	return &testEnv{hub: h, store: st, pair: ps, wsURL: wsURL}
+}
+
+func dial(t *testing.T, env *testEnv) *websocket.Conn {
+	t.Helper()
+	c, _, err := websocket.DefaultDialer.Dial(env.wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func sendMsg(t *testing.T, c *websocket.Conn, v any) {
+	t.Helper()
+	c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if err := c.WriteJSON(v); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+}
+
+// readMsg reads one JSON message and returns it as a generic map so that
+// the frozen protocol field names are asserted independently of the
+// implementation structs.
+func readMsg(t *testing.T, c *websocket.Conn) map[string]any {
+	t.Helper()
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	_, data, err := c.ReadMessage()
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(data, &m); err != nil {
+		t.Fatalf("unmarshal %q: %v", data, err)
+	}
+	return m
+}
+
+func assertKeys(t *testing.T, m map[string]any, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		if _, ok := m[k]; !ok {
+			t.Errorf("message %v missing field %q", m["type"], k)
+		}
+	}
+}
+
+func strField(t *testing.T, m map[string]any, key string) string {
+	t.Helper()
+	v, ok := m[key].(string)
+	if !ok {
+		t.Fatalf("field %q: want string, got %#v", key, m[key])
+	}
+	return v
+}
+
+func pairDevice(t *testing.T, c *websocket.Conn, code, name string) (token, deviceID, role string) {
+	t.Helper()
+	sendMsg(t, c, map[string]any{"type": "pair", "code": code, "device_name": name})
+	m := readMsg(t, c)
+	if m["type"] != "pair.ok" {
+		t.Fatalf("want pair.ok, got %v", m)
+	}
+	assertKeys(t, m, "type", "device_id", "token", "role")
+	return strField(t, m, "token"), strField(t, m, "device_id"), strField(t, m, "role")
+}
+
+func authDevice(t *testing.T, c *websocket.Conn, token string) (deviceID, role string) {
+	t.Helper()
+	sendMsg(t, c, map[string]any{"type": "auth", "token": token})
+	m := readMsg(t, c)
+	if m["type"] != "auth.ok" {
+		t.Fatalf("want auth.ok, got %v", m)
+	}
+	assertKeys(t, m, "type", "device_id", "role")
+	return strField(t, m, "device_id"), strField(t, m, "role")
+}
+
+// runChat collects chat.delta messages until chat.done for the given
+// req_id and returns the session id and delta texts in order.
+func runChat(t *testing.T, c *websocket.Conn, reqID string) (sessionID string, deltas []string) {
+	t.Helper()
+	for {
+		m := readMsg(t, c)
+		switch m["type"] {
+		case "chat.delta":
+			assertKeys(t, m, "type", "req_id", "session_id", "text")
+			if strField(t, m, "req_id") != reqID {
+				t.Fatalf("chat.delta req_id mismatch: %v", m)
+			}
+			deltas = append(deltas, strField(t, m, "text"))
+		case "chat.done":
+			assertKeys(t, m, "type", "req_id", "session_id")
+			if strField(t, m, "req_id") != reqID {
+				t.Fatalf("chat.done req_id mismatch: %v", m)
+			}
+			return strField(t, m, "session_id"), deltas
+		case "chat.err":
+			t.Fatalf("chat.err: %v", m["error"])
+		default:
+			t.Fatalf("unexpected message while streaming: %v", m)
+		}
+	}
+}
+
+func waitFor(t *testing.T, what string, fn func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !fn() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestPairThenChat(t *testing.T) {
+	env := newTestEnv(t)
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+
+	token, deviceID, role := pairDevice(t, c, code, "laptop")
+	if role != store.RoleOwner {
+		t.Fatalf("role = %q, want owner", role)
+	}
+	if token == "" || deviceID == "" {
+		t.Fatal("empty token or device_id")
+	}
+
+	// Reused code -> pair.err with a clear text.
+	sendMsg(t, c, map[string]any{"type": "pair", "code": code})
+	m := readMsg(t, c)
+	if m["type"] != "pair.err" {
+		t.Fatalf("want pair.err for reused code, got %v", m)
+	}
+	assertKeys(t, m, "type", "error")
+	if strField(t, m, "error") == "" {
+		t.Error("empty pair.err text")
+	}
+
+	// Expired code -> pair.err.
+	sum := sha256.Sum256([]byte("EXPIRED-CODE"))
+	if err := env.store.CreatePairCode(hex.EncodeToString(sum[:]), store.RoleDevice, "old", -time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	sendMsg(t, c, map[string]any{"type": "pair", "code": "EXPIRED-CODE"})
+	m = readMsg(t, c)
+	if m["type"] != "pair.err" {
+		t.Fatalf("want pair.err for expired code, got %v", m)
+	}
+
+	// Auth with the issued token.
+	devID2, role2 := authDevice(t, c, token)
+	if devID2 != deviceID || role2 != store.RoleOwner {
+		t.Fatalf("auth.ok mismatch: device_id=%q role=%q", devID2, role2)
+	}
+
+	// agents.list
+	sendMsg(t, c, map[string]any{"type": "agents.list", "req_id": "a1"})
+	m = readMsg(t, c)
+	if m["type"] != "agents.list" {
+		t.Fatalf("want agents.list, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id", "agents")
+	if strField(t, m, "req_id") != "a1" {
+		t.Fatal("req_id mismatch")
+	}
+	agents, ok := m["agents"].([]any)
+	if !ok || len(agents) != 1 {
+		t.Fatalf("agents = %v", m["agents"])
+	}
+	a0, _ := agents[0].(map[string]any)
+	assertKeys(t, a0, "id", "name", "status")
+	if strField(t, a0, "id") != "mock" || strField(t, a0, "status") != "online" {
+		t.Fatalf("agent = %v", a0)
+	}
+
+	// chat.send -> ordered deltas -> chat.done
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "c1", "agent": "mock", "text": "привет"})
+	sid, deltas := runChat(t, c, "c1")
+	if got := strings.Join(deltas, ""); got != "Вы сказали: привет" {
+		t.Fatalf("deltas joined = %q", got)
+	}
+	if len(deltas) < 2 {
+		t.Errorf("expected multiple deltas, got %d", len(deltas))
+	}
+
+	// History: user message + assistant reply, no duplicates.
+	msgs, err := env.store.ListMessages(sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %d, want 2", len(msgs))
+	}
+	if msgs[0].Role != "user" || msgs[0].Text != "привет" {
+		t.Fatalf("msgs[0] = %+v", msgs[0])
+	}
+	if msgs[1].Role != "assistant" || msgs[1].Text != "Вы сказали: привет" {
+		t.Fatalf("msgs[1] = %+v", msgs[1])
+	}
+}
+
+func TestAuth_Rejected(t *testing.T) {
+	env := newTestEnv(t)
+	ocode, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	ownerToken, _, _ := pairDevice(t, c, ocode, "laptop")
+
+	// Unknown token -> auth.err.
+	sendMsg(t, c, map[string]any{"type": "auth", "token": "bogus"})
+	m := readMsg(t, c)
+	if m["type"] != "auth.err" {
+		t.Fatalf("want auth.err, got %v", m)
+	}
+	assertKeys(t, m, "type", "error")
+	if strField(t, m, "error") == "" {
+		t.Error("empty auth.err text")
+	}
+
+	// Paired then revoked device -> auth.err.
+	dcode, _, err := env.pair.NewCode(store.RoleDevice, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2 := dial(t, env)
+	dToken, dID, dRole := pairDevice(t, c2, dcode, "phone")
+	if dRole != store.RoleDevice {
+		t.Fatalf("role = %q, want device", dRole)
+	}
+	if err := env.store.RevokeDevice(dID); err != nil {
+		t.Fatal(err)
+	}
+	c3 := dial(t, env)
+	sendMsg(t, c3, map[string]any{"type": "auth", "token": dToken})
+	m = readMsg(t, c3)
+	if m["type"] != "auth.err" {
+		t.Fatalf("want auth.err for revoked token, got %v", m)
+	}
+
+	// Daemon is alive: a fresh connection with a valid token works.
+	c4 := dial(t, env)
+	if _, role := authDevice(t, c4, ownerToken); role != store.RoleOwner {
+		t.Fatalf("role = %q, want owner", role)
+	}
+}
+
+func TestUnauthorizedMessage(t *testing.T) {
+	env := newTestEnv(t)
+	c := dial(t, env)
+	for _, msg := range []map[string]any{
+		{"type": "agents.list", "req_id": "u1"},
+		{"type": "chat.send", "req_id": "u2", "agent": "mock", "text": "hi"},
+		{"type": "devices.list", "req_id": "u3"},
+	} {
+		sendMsg(t, c, msg)
+		m := readMsg(t, c)
+		if m["type"] != "auth.err" || strField(t, m, "error") != "unauthorized" {
+			t.Fatalf("want auth.err{unauthorized} for %v, got %v", msg["type"], m)
+		}
+	}
+
+	// After auth the same connection works.
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+	sendMsg(t, c, map[string]any{"type": "agents.list", "req_id": "u4"})
+	m := readMsg(t, c)
+	if m["type"] != "agents.list" {
+		t.Fatalf("want agents.list after auth, got %v", m)
+	}
+}
+
+func TestChat_UnknownAgent(t *testing.T) {
+	env := newTestEnv(t)
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "x1", "agent": "nope", "text": "hi"})
+	m := readMsg(t, c)
+	if m["type"] != "chat.err" {
+		t.Fatalf("want chat.err, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id", "error")
+	if strField(t, m, "req_id") != "x1" {
+		t.Fatalf("req_id = %q", strField(t, m, "req_id"))
+	}
+	if got := strField(t, m, "error"); got != "агент не найден" {
+		t.Fatalf("error = %q, want %q", got, "агент не найден")
+	}
+
+	// The daemon answers the next request.
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "x2", "agent": "mock", "text": "здравствуй"})
+	sid, deltas := runChat(t, c, "x2")
+	if got := strings.Join(deltas, ""); got != "Вы сказали: здравствуй" {
+		t.Fatalf("deltas joined = %q", got)
+	}
+	msgs, err := env.store.ListMessages(sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 || msgs[0].Role != "user" || msgs[1].Role != "assistant" {
+		t.Fatalf("messages = %+v", msgs)
+	}
+}
+
+func TestStreamInterrupted(t *testing.T) {
+	env := newTestEnv(t)
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+
+	long := strings.Repeat("абвгдежзиклмнопрстуфхцчшщ", 4) // 88 runes -> ~20 chunks
+	full := "Вы сказали: " + long
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "s1", "agent": "mock", "text": long})
+
+	// Wait for the first delta, then disconnect.
+	var sid string
+	for {
+		m := readMsg(t, c)
+		if m["type"] != "chat.delta" {
+			t.Fatalf("want chat.delta, got %v", m)
+		}
+		sid = strField(t, m, "session_id")
+		break
+	}
+	c.Close()
+
+	// Store ends up with exactly the user message + a partial assistant
+	// reply, written once, without duplicates.
+	waitFor(t, "partial assistant message", func() bool {
+		msgs, err := env.store.ListMessages(sid, 0)
+		if err != nil {
+			return false
+		}
+		if len(msgs) != 2 {
+			return false
+		}
+		if msgs[0].Role != "user" || msgs[0].Text != long {
+			return false
+		}
+		if msgs[1].Role != "assistant" {
+			return false
+		}
+		partial := msgs[1].Text
+		return partial != "" && len(partial) < len(full) && strings.HasPrefix(full, partial)
+	})
+
+	// No duplicates after the next connection.
+	c2 := dial(t, env)
+	authDevice(t, c2, token)
+	time.Sleep(300 * time.Millisecond)
+	msgs, err := env.store.ListMessages(sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("messages after reconnect = %d, want 2", len(msgs))
+	}
+}
+
+func TestDeviceRevoke_Roles(t *testing.T) {
+	env := newTestEnv(t)
+	ocode, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcode, _, err := env.pair.NewCode(store.RoleDevice, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cO := dial(t, env)
+	oToken, oID, oRole := pairDevice(t, cO, ocode, "laptop")
+	if oRole != store.RoleOwner {
+		t.Fatalf("owner role = %q", oRole)
+	}
+	authDevice(t, cO, oToken)
+
+	cD := dial(t, env)
+	dToken, dID, dRole := pairDevice(t, cD, dcode, "phone")
+	if dRole != store.RoleDevice {
+		t.Fatalf("device role = %q", dRole)
+	}
+	authDevice(t, cD, dToken)
+
+	// devices.list (owner) with frozen field names.
+	sendMsg(t, cO, map[string]any{"type": "devices.list", "req_id": "dl1"})
+	m := readMsg(t, cO)
+	if m["type"] != "devices.list" {
+		t.Fatalf("want devices.list, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id", "devices")
+	devs, _ := m["devices"].([]any)
+	if len(devs) != 2 {
+		t.Fatalf("devices = %v", m["devices"])
+	}
+	d0, _ := devs[0].(map[string]any)
+	assertKeys(t, d0, "id", "name", "role", "created_at", "revoked")
+
+	// A device trying to revoke -> device.revoke.err.
+	sendMsg(t, cD, map[string]any{"type": "device.revoke", "req_id": "r1", "device_id": oID})
+	m = readMsg(t, cD)
+	if m["type"] != "device.revoke.err" {
+		t.Fatalf("want device.revoke.err, got %v", m)
+	}
+	if strField(t, m, "error") == "" {
+		t.Error("empty device.revoke.err text")
+	}
+
+	// Owner revokes the device -> device.revoke.ok.
+	sendMsg(t, cO, map[string]any{"type": "device.revoke", "req_id": "r2", "device_id": dID})
+	m = readMsg(t, cO)
+	if m["type"] != "device.revoke.ok" {
+		t.Fatalf("want device.revoke.ok, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id")
+	if strField(t, m, "req_id") != "r2" {
+		t.Fatalf("req_id = %q", strField(t, m, "req_id"))
+	}
+
+	// The revoked device can no longer authenticate.
+	c2 := dial(t, env)
+	sendMsg(t, c2, map[string]any{"type": "auth", "token": dToken})
+	m = readMsg(t, c2)
+	if m["type"] != "auth.err" {
+		t.Fatalf("want auth.err after revoke, got %v", m)
+	}
+
+	// The owner cannot be revoked.
+	sendMsg(t, cO, map[string]any{"type": "device.revoke", "req_id": "r3", "device_id": oID})
+	m = readMsg(t, cO)
+	if m["type"] != "device.revoke.err" {
+		t.Fatalf("want device.revoke.err for owner target, got %v", m)
+	}
+}
+
+func TestSessionsList(t *testing.T) {
+	env := newTestEnv(t)
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "sl0", "agent": "mock", "text": "первый вопрос"})
+	runChat(t, c, "sl0")
+
+	sendMsg(t, c, map[string]any{"type": "sessions.list", "req_id": "sl1", "agent": "mock"})
+	m := readMsg(t, c)
+	if m["type"] != "sessions.list" {
+		t.Fatalf("want sessions.list, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id", "sessions")
+	sessions, _ := m["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("sessions = %v", m["sessions"])
+	}
+	s0, _ := sessions[0].(map[string]any)
+	assertKeys(t, s0, "id", "title", "updated_at")
+	if strField(t, s0, "id") != "sess-1" {
+		t.Fatalf("session id = %v", s0["id"])
+	}
+	if strField(t, s0, "title") != "первый вопрос" {
+		t.Fatalf("title = %v", s0["title"])
+	}
+
+	// Unknown agent -> chat.err.
+	sendMsg(t, c, map[string]any{"type": "sessions.list", "req_id": "sl2", "agent": "nope"})
+	m = readMsg(t, c)
+	if m["type"] != "chat.err" {
+		t.Fatalf("want chat.err for unknown agent, got %v", m)
+	}
+}
+
+func TestBroadcastURL(t *testing.T) {
+	env := newTestEnv(t)
+	ocode, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcode, _, err := env.pair.NewCode(store.RoleDevice, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cO := dial(t, env)
+	oToken, _, _ := pairDevice(t, cO, ocode, "laptop")
+	authDevice(t, cO, oToken)
+	cD := dial(t, env)
+	dToken, _, _ := pairDevice(t, cD, dcode, "phone")
+	authDevice(t, cD, dToken)
+
+	env.hub.BroadcastURL("wss://hearth.local/ws")
+
+	for i, c := range []*websocket.Conn{cO, cD} {
+		m := readMsg(t, c)
+		if m["type"] != "server.url" {
+			t.Fatalf("conn %d: want server.url, got %v", i, m)
+		}
+		assertKeys(t, m, "type", "url")
+		if strField(t, m, "url") != "wss://hearth.local/ws" {
+			t.Fatalf("conn %d: url = %v", i, m["url"])
+		}
+	}
+}

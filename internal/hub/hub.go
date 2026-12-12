@@ -1,0 +1,534 @@
+package hub
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/NordSteph/hearth/internal/adapter"
+	"github.com/NordSteph/hearth/internal/pairing"
+	"github.com/NordSteph/hearth/internal/store"
+)
+
+const (
+	// writeBuf is the per-connection outbound queue size. The write pump
+	// is the only goroutine writing to the connection.
+	writeBuf = 64
+	// readLimit caps a single inbound message at 1 MiB.
+	readLimit = 1 << 20
+	// writeWait is the per-write deadline on the connection.
+	writeWait = 10 * time.Second
+	// titleRunes truncates session titles (mirrors the mock agent).
+	titleRunes = 40
+	// errUnauthorized is the frozen error text for messages sent before
+	// auth.ok (and for owner-only operations attempted by a device).
+	errUnauthorized = "unauthorized"
+	// errAgentNotFound is the frozen error text for an unknown agent.
+	errAgentNotFound = "агент не найден"
+)
+
+// HubConfig bundles the hub dependencies.
+type HubConfig struct {
+	Pair     *pairing.Service
+	Registry *adapter.Registry
+	Store    *store.Store
+}
+
+// Hub serves WebSocket client connections: pairing, token auth, chat
+// streaming through agents and device management.
+type Hub struct {
+	cfg      HubConfig
+	upgrader websocket.Upgrader
+
+	// mu guards clients, the registry of authenticated connections used
+	// by BroadcastURL. Unauthenticated connections are not registered.
+	mu      sync.Mutex
+	clients map[*client]struct{}
+}
+
+// New returns a Hub wired to the given dependencies.
+func New(cfg HubConfig) *Hub {
+	return &Hub{cfg: cfg, clients: make(map[*client]struct{})}
+}
+
+// Handler returns the HTTP handler serving WebSocket connections. Mount
+// it at /ws (phase-1 daemon main does exactly that).
+func (h *Hub) Handler() http.Handler {
+	return http.HandlerFunc(h.serve)
+}
+
+// serve upgrades the request and runs the connection until it closes.
+func (h *Hub) serve(w http.ResponseWriter, r *http.Request) {
+	conn, err := h.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	c := &client{
+		hub:  h,
+		conn: conn,
+		send: make(chan []byte, writeBuf),
+		done: make(chan struct{}),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	c.cancel = cancel
+	go c.writePump()
+	c.readPump(ctx) // blocks until the connection breaks; then cleans up
+}
+
+// client is one WebSocket connection. The authed/device fields are owned
+// by the reader goroutine (guarded by mu for future handlers running in
+// other goroutines); send/done are consumed by the write pump and by
+// message senders, which must never block forever.
+type client struct {
+	hub  *Hub
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+
+	closeOnce sync.Once
+	cancel    context.CancelFunc
+
+	mu     sync.Mutex
+	authed bool
+	device pairing.Device
+}
+
+// close tears the connection down exactly once: cancels the per-connection
+// context (stopping chat streams), wakes the write pump, closes the socket
+// and removes the client from the broadcast registry.
+func (c *client) close() {
+	c.closeOnce.Do(func() {
+		c.cancel()
+		close(c.done)
+		c.conn.Close()
+		h := c.hub
+		h.mu.Lock()
+		delete(h.clients, c)
+		h.mu.Unlock()
+	})
+}
+
+// writePump is the sole writer to the connection; all outbound messages
+// are marshalled before being enqueued on send.
+func (c *client) writePump() {
+	for {
+		select {
+		case data := <-c.send:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				c.close()
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
+}
+
+// readPump reads messages until the connection breaks, then closes it.
+func (c *client) readPump(ctx context.Context) {
+	defer c.close()
+	c.conn.SetReadLimit(readLimit)
+	for {
+		_, data, err := c.conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		c.handle(ctx, data)
+	}
+}
+
+// sendJSON marshals v and queues it for the write pump. Once the
+// connection is done the message is dropped: nothing is written after
+// Close.
+func (c *client) sendJSON(v any) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	select {
+	case c.send <- data:
+	case <-c.done:
+	}
+}
+
+// setAuthed records the authenticated device on the connection.
+func (c *client) setAuthed(dev pairing.Device) {
+	c.mu.Lock()
+	c.authed = true
+	c.device = dev
+	c.mu.Unlock()
+}
+
+// authState returns the connection's auth state.
+func (c *client) authState() (bool, pairing.Device) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.authed, c.device
+}
+
+// handle decodes one inbound message and dispatches it. Before auth.ok
+// only pair and auth are accepted; everything else yields
+// auth.err{"unauthorized"}.
+func (c *client) handle(ctx context.Context, data []byte) {
+	var m envelope
+	if err := json.Unmarshal(data, &m); err != nil {
+		c.sendJSON(authErrMsg{Type: msgAuthErr, Error: "invalid JSON"})
+		return
+	}
+	switch m.Type {
+	case msgPair:
+		c.handlePair(m)
+		return
+	case msgAuth:
+		c.handleAuth(m)
+		return
+	}
+	authed, dev := c.authState()
+	if !authed {
+		c.sendJSON(authErrMsg{Type: msgAuthErr, Error: errUnauthorized})
+		return
+	}
+	switch m.Type {
+	case msgAgentsList:
+		c.handleAgentsList(ctx, m)
+	case msgChatSend:
+		c.handleChatSend(ctx, m, dev)
+	case msgSessionsList:
+		c.handleSessionsList(ctx, m)
+	case msgDevicesList:
+		c.handleDevicesList(m, dev)
+	case msgDeviceRevoke:
+		c.handleDeviceRevoke(m, dev)
+	default:
+		// Unknown message types are ignored; the protocol is frozen.
+	}
+}
+
+// handlePair consumes a pair code and returns the issued token. The
+// connection is NOT authenticated by pairing (the client must auth
+// separately). Tokens are never logged.
+func (c *client) handlePair(m envelope) {
+	token, dev, err := c.hub.cfg.Pair.Pair(m.Code, m.DeviceName)
+	if err != nil {
+		c.sendJSON(pairErrMsg{Type: msgPairErr, Error: pairErrorText(err)})
+		return
+	}
+	c.sendJSON(pairOKMsg{
+		Type:     msgPairOK,
+		DeviceID: dev.ID,
+		Token:    token,
+		Role:     dev.Role,
+	})
+}
+
+// handleAuth authenticates the connection by token and registers it for
+// broadcasts. The role comes from the stored device.
+func (c *client) handleAuth(m envelope) {
+	dev, err := c.hub.cfg.Pair.Authenticate(m.Token)
+	if err != nil {
+		c.sendJSON(authErrMsg{Type: msgAuthErr, Error: authErrorText(err)})
+		return
+	}
+	c.setAuthed(dev)
+	h := c.hub
+	h.mu.Lock()
+	h.clients[c] = struct{}{}
+	h.mu.Unlock()
+	c.sendJSON(authOKMsg{Type: msgAuthOK, DeviceID: dev.ID, Role: dev.Role})
+}
+
+// handleAgentsList answers agents.list with the registry contents and
+// each agent's status; an agent whose Status errors is reported offline.
+func (c *client) handleAgentsList(ctx context.Context, m envelope) {
+	agents := c.hub.cfg.Registry.List()
+	out := make([]agentDTO, 0, len(agents))
+	for _, a := range agents {
+		status, err := a.Status(ctx)
+		if err != nil {
+			status = "offline"
+		}
+		out = append(out, agentDTO{ID: a.ID(), Name: a.Name(), Status: status})
+	}
+	c.sendJSON(agentsListOutMsg{Type: msgAgentsList, ReqID: m.ReqID, Agents: out})
+}
+
+// handleChatSend stores the user message immediately, then streams the
+// agent reply in a separate goroutine (deltas -> chat.done).
+//
+// Session ids: when the client sends none, the hub creates its own store
+// session id and passes an empty SessionID to the agent (the agent keeps
+// its own session view, e.g. "sess-1" for the mock); deltas and chat.done
+// carry the store session id, which is what ListMessages queries. When the
+// client sends a session_id, it is passed to the agent and mirrored into
+// the store if unknown, so continuations persist.
+func (c *client) handleChatSend(ctx context.Context, m envelope, dev pairing.Device) {
+	agent, err := c.hub.cfg.Registry.Get(m.Agent)
+	if err != nil {
+		c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: errAgentNotFound})
+		return
+	}
+	sid := m.SessionID
+	agentSid := m.SessionID
+	if sid == "" {
+		sid, err = newSessionID()
+		if err != nil {
+			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: err.Error()})
+			return
+		}
+		agentSid = "" // let the agent create its own session
+		if err := c.hub.cfg.Store.CreateSession(sid, agent.ID(), dev.ID, titleOf(m.Text)); err != nil {
+			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: err.Error()})
+			return
+		}
+	} else if !c.sessionExists(agent.ID(), sid) {
+		// Mirror an agent-side session id into the store so the history
+		// of a continued session persists.
+		_ = c.hub.cfg.Store.CreateSession(sid, agent.ID(), dev.ID, titleOf(m.Text))
+	}
+	// The user message is written once, immediately at chat.send.
+	if err := c.hub.cfg.Store.AddMessage(sid, "user", m.Text); err != nil {
+		c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: storeErrorText(err)})
+		return
+	}
+	c.startStream(ctx, agent, agentSid, sid, m.ReqID, m.Text)
+}
+
+// sessionExists reports whether the store knows a session of the agent.
+func (c *client) sessionExists(agentID, sessionID string) bool {
+	sessions, err := c.hub.cfg.Store.ListSessions(agentID)
+	if err != nil {
+		return false
+	}
+	for _, s := range sessions {
+		if s.ID == sessionID {
+			return true
+		}
+	}
+	return false
+}
+
+// startStream runs one agent chat in its own goroutine: Recv chunks are
+// forwarded as chat.delta messages in order. The accumulated assistant
+// text is written to the store exactly once on every exit path — full
+// text on chat.done, partial text if the connection drops mid-stream.
+// agentSid goes to the agent ("" lets it create its own session); sid is
+// the store session id carried in deltas/done and used for persistence.
+func (c *client) startStream(ctx context.Context, agent adapter.Agent, agentSid, sid, reqID, text string) {
+	go func() {
+		stream, err := agent.Chat(ctx, adapter.ChatRequest{SessionID: agentSid, Text: text})
+		if err != nil {
+			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: reqID, Error: err.Error()})
+			return
+		}
+
+		// Watcher: Recv blocks, so closing the stream when the connection
+		// context is cancelled is the only way to unblock an interrupted
+		// stream. The hub owns stream lifecycle: it always closes it.
+		stop := make(chan struct{})
+		defer close(stop)
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = stream.Close()
+			case <-stop:
+			}
+		}()
+
+		var sb strings.Builder
+		saved := false
+		save := func() {
+			if saved {
+				return
+			}
+			saved = true
+			if sb.Len() > 0 {
+				_ = c.hub.cfg.Store.AddMessage(sid, "assistant", sb.String())
+			}
+		}
+		defer save()
+
+		for {
+			chunk, err := stream.Recv()
+			if err != nil {
+				switch {
+				case errors.Is(err, io.EOF):
+					// Persist before chat.done is delivered: the client may
+					// read the history as soon as it sees chat.done.
+					save()
+					c.sendJSON(chatDoneMsg{Type: msgChatDone, ReqID: reqID, SessionID: sid})
+				case ctx.Err() != nil:
+					// Connection closed mid-stream: the partial answer is
+					// saved by the deferred save, exactly once.
+				default:
+					c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: reqID, Error: err.Error()})
+				}
+				return
+			}
+			sb.WriteString(chunk.Text)
+			c.sendJSON(chatDeltaMsg{
+				Type:      msgChatDelta,
+				ReqID:     reqID,
+				SessionID: sid,
+				Text:      chunk.Text,
+			})
+			if chunk.Done {
+				save()
+				c.sendJSON(chatDoneMsg{Type: msgChatDone, ReqID: reqID, SessionID: sid})
+				return
+			}
+		}
+	}()
+}
+
+// handleSessionsList answers sessions.list from the agent's session view.
+// An unknown agent yields chat.err (the protocol has no sessions.err).
+func (c *client) handleSessionsList(ctx context.Context, m envelope) {
+	agent, err := c.hub.cfg.Registry.Get(m.Agent)
+	if err != nil {
+		c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: errAgentNotFound})
+		return
+	}
+	infos, err := agent.Sessions(ctx)
+	if err != nil {
+		c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: err.Error()})
+		return
+	}
+	out := make([]sessionDTO, 0, len(infos))
+	for _, s := range infos {
+		out = append(out, sessionDTO{ID: s.ID, Title: s.Title, UpdatedAt: s.UpdatedAt})
+	}
+	c.sendJSON(sessionsListOutMsg{Type: msgSessionsList, ReqID: m.ReqID, Sessions: out})
+}
+
+// handleDevicesList answers devices.list; owner-only (a device gets
+// auth.err{"unauthorized"} — the protocol has no devices.err).
+func (c *client) handleDevicesList(m envelope, dev pairing.Device) {
+	if dev.Role != store.RoleOwner {
+		c.sendJSON(authErrMsg{Type: msgAuthErr, Error: errUnauthorized})
+		return
+	}
+	devs, err := c.hub.cfg.Store.ListDevices()
+	if err != nil {
+		c.sendJSON(authErrMsg{Type: msgAuthErr, Error: err.Error()})
+		return
+	}
+	out := make([]deviceDTO, 0, len(devs))
+	for _, d := range devs {
+		out = append(out, deviceDTO{
+			ID:      d.ID,
+			Name:    d.Name,
+			Role:    d.Role,
+			CreatedAt: nil, // store.Device does not track creation time yet
+			Revoked: d.RevokedAt != nil,
+		})
+	}
+	c.sendJSON(devicesListOutMsg{Type: msgDevicesList, ReqID: m.ReqID, Devices: out})
+}
+
+// handleDeviceRevoke revokes a device on behalf of the caller; the
+// owner-only check lives in pairing.Revoke (ErrNotOwner otherwise).
+func (c *client) handleDeviceRevoke(m envelope, dev pairing.Device) {
+	if err := c.hub.cfg.Pair.Revoke(m.DeviceID, dev.ID); err != nil {
+		c.sendJSON(deviceRevokeErrMsg{Type: msgDeviceRevokeErr, Error: revokeErrorText(err)})
+		return
+	}
+	c.sendJSON(deviceRevokeOKMsg{Type: msgDeviceRevokeOK, ReqID: m.ReqID})
+}
+
+// BroadcastURL sends server.url to every authenticated connection. It is
+// the phase-3 stub for advertising the daemon's remote WebSocket endpoint.
+func (h *Hub) BroadcastURL(url string) {
+	h.mu.Lock()
+	clients := make([]*client, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.Unlock()
+
+	data, err := json.Marshal(serverURLMsg{Type: msgServerURL, URL: url})
+	if err != nil {
+		return
+	}
+	for _, c := range clients {
+		select {
+		case c.send <- data:
+		case <-c.done:
+		}
+	}
+}
+
+// newSessionID returns a random 32-char hex session id.
+func newSessionID() (string, error) {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
+}
+
+// titleOf truncates text to titleRunes runes for use as a session title.
+func titleOf(text string) string {
+	r := []rune(text)
+	if len(r) > titleRunes {
+		r = r[:titleRunes]
+	}
+	return string(r)
+}
+
+// pairErrorText maps pair/store sentinels to clear client-facing text.
+func pairErrorText(err error) string {
+	switch {
+	case errors.Is(err, store.ErrPairCodeExpired):
+		return "код Pair устарел"
+	case errors.Is(err, store.ErrPairCodeUsed):
+		return "код Pair уже использован"
+	case errors.Is(err, store.ErrNotFound):
+		return "код Pair не найден"
+	default:
+		return err.Error()
+	}
+}
+
+// authErrorText maps pairing sentinels to clear client-facing text.
+func authErrorText(err error) string {
+	switch {
+	case errors.Is(err, pairing.ErrUnknownToken):
+		return "неизвестный токен"
+	case errors.Is(err, pairing.ErrTokenRevoked):
+		return "токен отозван"
+	default:
+		return err.Error()
+	}
+}
+
+// revokeErrorText maps pairing/store sentinels to clear client-facing text.
+func revokeErrorText(err error) string {
+	switch {
+	case errors.Is(err, pairing.ErrNotOwner):
+		return "операция требует роль owner"
+	case errors.Is(err, pairing.ErrOwnerProtected):
+		return "владельца нельзя отозвать"
+	case errors.Is(err, store.ErrNotFound):
+		return "устройство не найдено"
+	default:
+		return err.Error()
+	}
+}
+
+// storeErrorText maps store sentinels to clear client-facing text.
+func storeErrorText(err error) string {
+	if errors.Is(err, store.ErrNotFound) {
+		return "сессия не найдена"
+	}
+	return err.Error()
+}
