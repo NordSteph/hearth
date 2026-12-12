@@ -3,6 +3,7 @@ package store
 import (
 	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -100,6 +101,43 @@ func TestPairCode_ExpireAndReuse(t *testing.T) {
 
 	if _, err := s.ConsumePairCode("hash-missing"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("ConsumePairCode(missing) error = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPairCode_ConcurrentConsume(t *testing.T) {
+	s := newTestStore(t)
+
+	if err := s.CreatePairCode("hash-race", "pair", "kitchen tablet", time.Hour); err != nil {
+		t.Fatalf("CreatePairCode: %v", err)
+	}
+
+	const consumers = 8
+	results := make(chan error, consumers)
+	var wg sync.WaitGroup
+	for i := 0; i < consumers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := s.ConsumePairCode("hash-race")
+			results <- err
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	successes := 0
+	for err := range results {
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrPairCodeUsed):
+			// Expected for the losing consumers.
+		default:
+			t.Errorf("ConsumePairCode(concurrent) error = %v, want nil or ErrPairCodeUsed", err)
+		}
+	}
+	if successes != 1 {
+		t.Errorf("successful consumes = %d, want exactly 1", successes)
 	}
 }
 

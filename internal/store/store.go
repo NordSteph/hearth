@@ -226,33 +226,50 @@ func (s *Store) CreatePairCode(codeHash, purpose, deviceName string, ttl time.Du
 }
 
 // ConsumePairCode atomically consumes a pair code and returns its payload.
-// It returns ErrNotFound, ErrPairCodeExpired or ErrPairCodeUsed.
+// Consumption is a single conditional UPDATE guarded by used_at IS NULL, so
+// concurrent consumers can never both succeed. It returns ErrNotFound,
+// ErrPairCodeExpired or ErrPairCodeUsed.
 func (s *Store) ConsumePairCode(codeHash string) (PairCode, error) {
+	now := time.Now().UnixNano()
+	res, err := s.db.Exec(
+		`UPDATE pair_codes SET used_at = ? WHERE code_hash = ? AND used_at IS NULL`,
+		now, codeHash)
+	if err != nil {
+		return PairCode{}, fmt.Errorf("consume pair code: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return PairCode{}, fmt.Errorf("consume pair code: %w", err)
+	}
+	if n == 0 {
+		// Nothing consumed: distinguish "unknown code" from "already used".
+		var one int
+		err := s.db.QueryRow(`SELECT 1 FROM pair_codes WHERE code_hash = ?`, codeHash).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return PairCode{}, ErrNotFound
+		}
+		if err != nil {
+			return PairCode{}, fmt.Errorf("consume pair code: %w", err)
+		}
+		return PairCode{}, ErrPairCodeUsed
+	}
+
 	var (
 		pc      PairCode
 		expires int64
-		used    sql.NullInt64
 	)
-	err := s.db.QueryRow(
-		`SELECT purpose, device_name, expires_at, used_at FROM pair_codes WHERE code_hash = ?`,
+	err = s.db.QueryRow(
+		`SELECT purpose, device_name, expires_at FROM pair_codes WHERE code_hash = ?`,
 		codeHash,
-	).Scan(&pc.Purpose, &pc.DeviceName, &expires, &used)
+	).Scan(&pc.Purpose, &pc.DeviceName, &expires)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Unreachable: the row was just updated by this call.
 		return PairCode{}, ErrNotFound
 	}
 	if err != nil {
 		return PairCode{}, fmt.Errorf("consume pair code: %w", err)
 	}
-
-	now := time.Now().UnixNano()
-	if used.Valid {
-		return PairCode{}, ErrPairCodeUsed
-	}
-	expired := expires < now
-	if _, err := s.db.Exec(`UPDATE pair_codes SET used_at = ? WHERE code_hash = ?`, now, codeHash); err != nil {
-		return PairCode{}, fmt.Errorf("consume pair code: %w", err)
-	}
-	if expired {
+	if expires < now {
 		return PairCode{}, ErrPairCodeExpired
 	}
 	return pc, nil
