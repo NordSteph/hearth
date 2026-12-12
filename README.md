@@ -4,14 +4,13 @@
 
 Статус: фаза 1 — Daemon Core в разработке.
 
-## Замечание по branch protection
+## Branch protection
 
-Попытка включить branch protection на `main`
-(`required_pull_request_reviews`) вернула HTTP 404 на момент инициализации
-репозитория (ветка `main` ещё не существовала на remote; при 403 это означает,
-что функция доступна только на приватном плане). Настроить вручную при
-необходимости: Settings → Branches → Add branch protection rule → `main` →
-Require a pull request before merging.
+Branch protection на `main` настроена через API
+(`required_pull_request_reviews`, 1 approving review, admin не блокируется).
+При первой попытке API вернул 404 (ветка `main` ещё не существовала на remote);
+повтор после push `main` — успех. Если у репозитория появится приватный план или
+политика изменится — проверить: Settings → Branches.
 
 ## Сборка
 
