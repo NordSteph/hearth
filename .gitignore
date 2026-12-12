@@ -1,0 +1,10 @@
+# binaries
+hearthd.exe
+*.exe
+bin/
+
+# controller workspace — never commit
+.superpowers/
+
+# local config / artifacts
+*.log
