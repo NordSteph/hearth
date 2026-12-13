@@ -1,0 +1,302 @@
+// Package web поднимает HTTP-сервер фаза-1 демона Hearth:
+// healthz, WebSocket-хаб, сервер-страницу и QR парования.
+//
+// Контракт безопасности (рулинг контроллера, Task 6):
+//   - открытый код парования держится ТОЛЬКО в памяти этого пакета
+//     (holder) и отдаётся в открытом виде лишь в момент генерации;
+//     в БД никогда пишется только SHA-256-хеш (см. internal/pairing);
+//   - админ-действия страницы вынесены в JSON-эндпоинты /api/* под
+//     заголовком Authorization (Bearer-токен; WS-протокол Task 5 заморожен);
+//   - токены устройств не логируются и не попадают в HTML.
+package web
+
+import (
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"html/template"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
+
+	"github.com/NordSteph/hearth/internal/adapter"
+	"github.com/NordSteph/hearth/internal/config"
+	"github.com/NordSteph/hearth/internal/hub"
+	"github.com/NordSteph/hearth/internal/pairing"
+	"github.com/NordSteph/hearth/internal/store"
+)
+
+//go:embed pages/server.html
+var pageFS embed.FS
+
+var pageTmpl = template.Must(template.ParseFS(pageFS, "pages/server.html"))
+
+// heldCode — активный код парования, живущий только в памяти.
+type heldCode struct {
+	code      string
+	expiresAt time.Time
+}
+
+// Server — HTTP-сервер демона.
+type Server struct {
+	hub      *hub.Hub
+	pair     *pairing.Service
+	registry *adapter.Registry
+	store    *store.Store
+	cfg      *config.Config
+
+	mu     sync.Mutex
+	holder *heldCode
+}
+
+// New создаёт сервер. Зависимости передаются готовыми (собираются в cmd/hearthd).
+func New(h *hub.Hub, ps *pairing.Service, reg *adapter.Registry, st *store.Store, cfg *config.Config) *Server {
+	return &Server{hub: h, pair: ps, registry: reg, store: st, cfg: cfg}
+}
+
+// Handler собирает маршруты. Метод-ограничения ServeMux дают 405 на чужой
+// метод и 404 на неизвестный путь автоматически.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /{$}", s.handlePage)
+	mux.Handle("/ws", s.hub.Handler())
+	mux.HandleFunc("GET /qr.png", s.handleQR)
+	mux.HandleFunc("POST /api/pair-code/new", s.handleNewCode)
+	mux.HandleFunc("POST /api/devices/revoke", s.handleRevoke)
+	mux.HandleFunc("GET /api/server/state", s.handleState)
+	return mux
+}
+
+// --- страницы и healthz -----------------------------------------------------
+
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type agentView struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Status string `json:"status"`
+}
+
+type deviceView struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Role    string `json:"role"`
+	Revoked bool   `json:"revoked"`
+	IsOwner bool   `json:"is_owner"`
+}
+
+type pageData struct {
+	Agents    []agentView
+	Devices   []deviceView
+	Code      string
+	QRURL     string
+	ExpiresAt string
+}
+
+func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
+	d := pageData{
+		Agents:  s.agentViews(r),
+		Devices: s.deviceViews(),
+	}
+	if code, exp, ok := s.activeCode(); ok {
+		d.Code = code
+		d.ExpiresAt = exp.Format(time.RFC3339)
+		d.QRURL = "/qr.png?code=" + url.QueryEscape(code)
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := pageTmpl.Execute(w, d); err != nil {
+		s.logf("page render: %v", err)
+	}
+}
+
+func (s *Server) agentViews(r *http.Request) []agentView {
+	list := s.registry.List()
+	out := make([]agentView, 0, len(list))
+	for _, a := range list {
+		st, err := a.Status(r.Context())
+		if err != nil || st == "" {
+			st = "offline"
+		}
+		out = append(out, agentView{ID: a.ID(), Name: a.Name(), Status: st})
+	}
+	return out
+}
+
+func (s *Server) deviceViews() []deviceView {
+	devs, err := s.store.ListDevices()
+	if err != nil {
+		s.logf("list devices: %v", err)
+		return nil
+	}
+	out := make([]deviceView, 0, len(devs))
+	for _, d := range devs {
+		out = append(out, deviceView{
+			ID:      d.ID,
+			Name:    d.Name,
+			Role:    d.Role,
+			Revoked: d.RevokedAt != nil,
+			IsOwner: d.Role == store.RoleOwner,
+		})
+	}
+	return out
+}
+
+// --- holder активного кода --------------------------------------------------
+
+// activeCode возвращает активный код, если он есть и не истёк.
+// По истечении срока holder очищается.
+func (s *Server) activeCode() (code string, expires time.Time, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.holder == nil {
+		return "", time.Time{}, false
+	}
+	if !time.Now().Before(s.holder.expiresAt) {
+		s.holder = nil
+		return "", time.Time{}, false
+	}
+	return s.holder.code, s.holder.expiresAt, true
+}
+
+// --- QR ---------------------------------------------------------------------
+
+func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	held, _, ok := s.activeCode()
+	if !ok || code == "" || code != held {
+		http.Error(w, "нет активного кода парования", http.StatusBadRequest)
+		return
+	}
+	content := "hearth://" + s.cfg.ListenAddr + "#" + code
+	png, err := qrcode.Encode(content, qrcode.Medium, 256)
+	if err != nil {
+		s.logf("qr encode: %v", err)
+		http.Error(w, "не удалось построить QR", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	_, _ = w.Write(png)
+}
+
+// --- /api/* -----------------------------------------------------------------
+
+func (s *Server) handleNewCode(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireOwner(w, r); !ok {
+		return
+	}
+	code, expiresAt, err := s.pair.NewCode(store.RoleDevice, "web")
+	if err != nil {
+		s.logf("pair-code/new: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "не удалось создать код"})
+		return
+	}
+	s.mu.Lock()
+	s.holder = &heldCode{code: code, expiresAt: expiresAt}
+	s.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"code":       code,
+		"purpose":    store.RoleDevice,
+		"expires_at": expiresAt,
+	})
+}
+
+func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	owner, ok := s.requireOwner(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		DeviceID string `json:"device_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.DeviceID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "нужно поле device_id"})
+		return
+	}
+	if err := s.pair.Revoke(req.DeviceID, owner.ID); err != nil {
+		switch {
+		case errors.Is(err, pairing.ErrOwnerProtected):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "нельзя отозвать owner-устройство"})
+		case errors.Is(err, pairing.ErrNotOwner):
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "отзывать может только owner"})
+		case errors.Is(err, store.ErrNotFound):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "устройство не найдено или уже отозвано"})
+		default:
+			s.logf("devices/revoke: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "внутренняя ошибка"})
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
+	token := bearerToken(r)
+	if token == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "нужен токен устройства"})
+		return
+	}
+	if _, err := s.pair.Authenticate(token); err != nil {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "недействительный или отозванный токен"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"agents":  s.agentViews(r),
+		"devices": s.deviceViews(),
+	})
+}
+
+// requireOwner аутентифицирует Bearer-токен и проверяет роль owner.
+// При неудаче пишет ответ и возвращает ok=false. Токен нигде не логируется.
+func (s *Server) requireOwner(w http.ResponseWriter, r *http.Request) (pairing.Device, bool) {
+	token := bearerToken(r)
+	if token == "" {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "нужен токен устройства (заголовок Authorization: Bearer ...)"})
+		return pairing.Device{}, false
+	}
+	dev, err := s.pair.Authenticate(token)
+	if err != nil {
+		if errors.Is(err, pairing.ErrTokenRevoked) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "токен отозван"})
+		} else {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "неизвестный токен"})
+		}
+		return pairing.Device{}, false
+	}
+	if dev.Role != store.RoleOwner {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "нужны права owner"})
+		return pairing.Device{}, false
+	}
+	return dev, true
+}
+
+func bearerToken(r *http.Request) string {
+	rest, found := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !found {
+		return ""
+	}
+	return strings.TrimSpace(rest)
+}
+
+// --- утилиты ----------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		// заголовки уже отправлены; сделать нечего
+		_ = err
+	}
+}
+
+func (s *Server) logf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "hearthd web: "+format+"\n", args...)
+}
