@@ -397,8 +397,20 @@ func TestAPIServerState(t *testing.T) {
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("no token: status = %d, want 401", resp.StatusCode)
 	}
-	// Owner token -> agents and devices.
+	// Device token -> 403 (owner only).
+	devToken, _ := pairDevice(t, env)
 	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/server/state", nil)
+	req.Header.Set("Authorization", "Bearer "+devToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("device token: status = %d, want 403", resp.StatusCode)
+	}
+	// Owner token -> agents and devices.
+	req, _ = http.NewRequest(http.MethodGet, env.srv.URL+"/api/server/state", nil)
 	req.Header.Set("Authorization", "Bearer "+env.token)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -424,8 +436,18 @@ func TestAPIServerState(t *testing.T) {
 	if len(out.Agents) != 1 || out.Agents[0].ID != "mock" || out.Agents[0].Name != "Mock Agent" || out.Agents[0].Status != "online" {
 		t.Errorf("agents = %+v, want [mock/Mock Agent/online]", out.Agents)
 	}
-	if len(out.Devices) != 1 || out.Devices[0].ID != env.owner.ID || out.Devices[0].Role != store.RoleOwner {
-		t.Errorf("devices = %+v", out.Devices)
+	if len(out.Devices) != 2 {
+		t.Errorf("devices = %+v, want owner + device", out.Devices)
+	} else {
+		var sawOwner bool
+		for _, d := range out.Devices {
+			if d.ID == env.owner.ID && d.Role == store.RoleOwner {
+				sawOwner = true
+			}
+		}
+		if !sawOwner {
+			t.Errorf("owner device missing from %+v", out.Devices)
+		}
 	}
 }
 

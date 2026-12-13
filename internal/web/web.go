@@ -239,13 +239,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
-	token := bearerToken(r)
-	if token == "" {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "нужен токен устройства"})
-		return
-	}
-	if _, err := s.pair.Authenticate(token); err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "недействительный или отозванный токен"})
+	if _, ok := s.requireOwner(w, r); !ok {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
