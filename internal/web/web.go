@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -167,6 +168,30 @@ func (s *Server) activeCode() (code string, expires time.Time, ok bool) {
 	return s.holder.code, s.holder.expiresAt, true
 }
 
+// SeedCode укладывает заранее сгенерированный код парования в holder.
+// Используется cmd/hearthd при первом запуске (bootstrap): на свежем
+// DataDir устройств ещё нет, а POST /api/pair-code/new требует owner —
+// курица и яйцо. Код живёт только в памяти этого пакета.
+func (s *Server) SeedCode(code string, expiresAt time.Time) {
+	s.mu.Lock()
+	s.holder = &heldCode{code: code, expiresAt: expiresAt}
+	s.mu.Unlock()
+}
+
+// qrHost маппит wildcard-адрес прослушивания на хост для QR и ссылки
+// hearth:// (рулинг контроллера, Task 7): в локальном сценарии v1.0
+// 0.0.0.0:port, :port и [::]:port показываются как 127.0.0.1:port.
+func qrHost(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "[::]" {
+		return net.JoinHostPort("127.0.0.1", port)
+	}
+	return addr
+}
+
 // --- QR ---------------------------------------------------------------------
 
 func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
@@ -176,7 +201,7 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "нет активного кода парования", http.StatusBadRequest)
 		return
 	}
-	content := "hearth://" + s.cfg.ListenAddr + "#" + code
+	content := "hearth://" + qrHost(s.cfg.ListenAddr) + "#" + code
 	png, err := qrcode.Encode(content, qrcode.Medium, 256)
 	if err != nil {
 		s.logf("qr encode: %v", err)

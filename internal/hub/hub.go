@@ -27,6 +27,13 @@ const (
 	readLimit = 1 << 20
 	// writeWait is the per-write deadline on the connection.
 	writeWait = 10 * time.Second
+	// pongWait is how long readPump waits for any activity (message or
+	// pong) before considering the connection dead. Keepalive is a
+	// transport-level concern only (Task 7 ruling); the frozen wire
+	// protocol is not changed.
+	pongWait = 60 * time.Second
+	// pingPeriod pings clients well within pongWait.
+	pingPeriod = (pongWait * 9) / 10
 	// titleRunes truncates session titles (mirrors the mock agent).
 	titleRunes = 40
 	// errUnauthorized is the frozen error text for messages sent before
@@ -57,7 +64,13 @@ type Hub struct {
 
 // New returns a Hub wired to the given dependencies.
 func New(cfg HubConfig) *Hub {
-	return &Hub{cfg: cfg, clients: make(map[*client]struct{})}
+	// CheckOrigin is allow-all (Task 7 ruling, v1.0): external clients
+	// connect from any origin; the bundled web page is Same-Origin
+	// anyway. Revisit only if the threat model changes.
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool { return true },
+	}
+	return &Hub{cfg: cfg, upgrader: upgrader, clients: make(map[*client]struct{})}
 }
 
 // Handler returns the HTTP handler serving WebSocket connections. Mount
@@ -120,11 +133,21 @@ func (c *client) close() {
 // writePump is the sole writer to the connection; all outbound messages
 // are marshalled before being enqueued on send.
 func (c *client) writePump() {
+	ticker := time.NewTicker(pingPeriod)
+	defer ticker.Stop()
 	for {
 		select {
 		case data := <-c.send:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.TextMessage, data); err != nil {
+				c.close()
+				return
+			}
+		case <-ticker.C:
+			// Keepalive ping (Task 7 ruling): transport level only; the
+			// frozen protocol has no ping frames of its own.
+			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				c.close()
 				return
 			}
@@ -138,11 +161,18 @@ func (c *client) writePump() {
 func (c *client) readPump(ctx context.Context) {
 	defer c.close()
 	c.conn.SetReadLimit(readLimit)
+	// Keepalive (Task 7 ruling): every message or pong extends the read
+	// deadline; a dead connection is reaped after pongWait.
+	_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	c.conn.SetPongHandler(func(string) error {
+		return c.conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
 	for {
 		_, data, err := c.conn.ReadMessage()
 		if err != nil {
 			return
 		}
+		_ = c.conn.SetReadDeadline(time.Now().Add(pongWait))
 		c.handle(ctx, data)
 	}
 }
