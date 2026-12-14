@@ -1,6 +1,13 @@
-// Command hearthd is the Hearth phase-1 daemon gateway: it wires the
-// config, store, pairing service, adapter registry, hub and web server
-// into a single process and serves them on cfg.ListenAddr.
+// Command hearthd is the Hearth daemon gateway: it wires the config,
+// store, pairing service, adapter registry, hub and web server into a
+// single process and serves them on cfg.ListenAddr.
+//
+// Phase 2 (Task 5): adapters are built from the structured "adapters"
+// config section (mock | hermes | openclaw). A construction error of one
+// adapter never crashes the daemon: it is logged (without secrets) and
+// skipped; the remaining adapters still register. Startup discovery runs
+// in a goroutine and only logs liveness — registration does not depend
+// on it.
 //
 // Graceful shutdown (controller ruling, Task 7): SIGINT/SIGTERM trigger
 // http.Server.Shutdown with a ~5s timeout, then store.Close() runs and
@@ -17,12 +24,16 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/NordSteph/hearth/internal/adapter"
+	"github.com/NordSteph/hearth/internal/adapter/hermes"
 	"github.com/NordSteph/hearth/internal/adapter/mock"
+	"github.com/NordSteph/hearth/internal/adapter/openclaw"
 	"github.com/NordSteph/hearth/internal/config"
+	"github.com/NordSteph/hearth/internal/discovery"
 	"github.com/NordSteph/hearth/internal/hub"
 	"github.com/NordSteph/hearth/internal/pairing"
 	"github.com/NordSteph/hearth/internal/store"
@@ -34,6 +45,12 @@ var version = "dev"
 
 // dbName is the SQLite file created inside the data directory.
 const dbName = "hearth.db"
+
+// OpenClaw device identity/token files inside the data directory.
+const (
+	openclawIdentityFileName = "openclaw-device.json"
+	openclawTokenFileName    = "openclaw-device-token.json"
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -72,14 +89,8 @@ func run() error {
 	ps := pairing.New(st)
 
 	reg := adapter.NewRegistry()
-	for _, name := range cfg.Adapters {
-		switch name {
-		case "mock":
-			reg.Register(mock.New())
-		default:
-			log.Printf("hearthd: unknown agent %q, skipping", name)
-		}
-	}
+	buildAdapters(cfg, reg)
+	startDiscovery(cfg)
 
 	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st})
 	srv := web.New(h, ps, reg, st, cfg)
@@ -121,6 +132,109 @@ func run() error {
 		// store.Close() runs via defer; exit 0 (controller ruling, Task 7).
 		return nil
 	}
+}
+
+// buildAdapters constructs every adapter from the structured config and
+// registers it in reg. A construction error of ONE adapter never crashes
+// the daemon: the error is logged (without secrets — only ENV variable
+// NAMES may appear in messages) and that adapter is skipped; the rest
+// still register.
+func buildAdapters(cfg *config.Config, reg *adapter.Registry) {
+	for _, e := range cfg.Agents {
+		switch e.Type {
+		case config.AdapterTypeMock:
+			reg.Register(mock.New())
+			log.Printf("hearthd: adapter %q registered (mock)", adapterName(e))
+		case config.AdapterTypeHermes:
+			a, err := hermes.New(hermes.Config{
+				BaseURL:   e.BaseURL,
+				APIKeyEnv: e.APIKeyEnv,
+				AgentID:   "hermes",
+				AgentName: adapterName(e),
+			})
+			if err != nil {
+				// Явная ветка «не роняем демон»: ошибка конструирования
+				// одного адаптера — это лог-строка (без секретов) и пропуск.
+				log.Printf("hearthd: hermes adapter %q skipped: %v", adapterName(e), err)
+				continue
+			}
+			reg.Register(a)
+			log.Printf("hearthd: adapter %q registered (hermes at %s)", adapterName(e), e.BaseURL)
+		case config.AdapterTypeOpenClaw:
+			// Токен читается из ENV по имени из конфига; пустое значение
+			// допустимо (device-only режим). Значение не логируется.
+			a, err := openclaw.New(openclaw.AdapterConfig{
+				WSURL:        e.BaseURL,
+				GatewayToken: os.Getenv(e.TokenEnv),
+				IdentityPath: filepath.Join(cfg.DataDir, openclawIdentityFileName),
+				TokenPath:    filepath.Join(cfg.DataDir, openclawTokenFileName),
+				AgentID:      "openclaw",
+				AgentName:    adapterName(e),
+			})
+			if err != nil {
+				// Явная ветка «не роняем демон»: см. ветку hermes выше.
+				log.Printf("hearthd: openclaw adapter %q skipped: %v", adapterName(e), err)
+				continue
+			}
+			reg.Register(a)
+			log.Printf("hearthd: adapter %q registered (openclaw at %s)", adapterName(e), e.BaseURL)
+		default:
+			// Достижимо только при ручном конструировании Config:
+			// config.Load валидирует type раньше (applyDefaults).
+			log.Printf("hearthd: unknown adapter type %q, skipping", e.Type)
+		}
+	}
+}
+
+// adapterName возвращает отображаемое имя адаптера: имя из конфига или
+// дефолт типа (совпадает с дефолтами конструкторов адаптеров).
+func adapterName(e config.AdapterEntry) string {
+	if e.Name != "" {
+		return e.Name
+	}
+	switch e.Type {
+	case config.AdapterTypeHermes:
+		return "Hermes"
+	case config.AdapterTypeOpenClaw:
+		return "OpenClaw"
+	default:
+		return e.Type
+	}
+}
+
+// startDiscovery probes the configured hermes/openclaw targets in a
+// goroutine and logs which ones are alive. Adapter registration does NOT
+// depend on discovery: buildAdapters registers every adapter regardless
+// of probe outcome; the adapter Status reflects liveness.
+func startDiscovery(cfg *config.Config) {
+	var targets []discovery.Target
+	for _, e := range cfg.Agents {
+		if e.Type == config.AdapterTypeMock || e.BaseURL == "" {
+			continue
+		}
+		targets = append(targets, discovery.Target{
+			Type:    e.Type,
+			Name:    adapterName(e),
+			BaseURL: e.BaseURL,
+		})
+	}
+	if len(targets) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), discovery.DefaultTimeout+2*time.Second)
+		defer cancel()
+		alive := discovery.Discover(ctx, targets, discovery.DefaultTimeout)
+		if len(alive) == 0 {
+			log.Printf("hearthd: discovery: no agents responded (%d targets probed)", len(targets))
+			return
+		}
+		names := make([]string, 0, len(alive))
+		for _, a := range alive {
+			names = append(names, a.Name+" ("+a.Type+")")
+		}
+		log.Printf("hearthd: discovery: alive agents: %s", strings.Join(names, ", "))
+	}()
 }
 
 // bootstrapOwner creates an owner pair code on a fresh install (no devices
