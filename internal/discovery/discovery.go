@@ -73,7 +73,7 @@ func ProbeHTTPHealth(ctx context.Context, baseURL string, timeout time.Duration)
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
-		return ProbeResult{Latency: time.Since(start), Err: normalizeErr(healthURL, err)}
+		return ProbeResult{Latency: time.Since(start), Err: normalizeErr(healthURL, timeout, err)}
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -105,18 +105,27 @@ func ProbeWS(ctx context.Context, wsURL string, timeout time.Duration) ProbeResu
 	}
 	// gorilla's DialContext only honors ctx for the TCP dial, not for the
 	// handshake read; run it in a goroutine so ctx cancellation is honored
-	// at any stage. The channel is buffered, so the goroutine never blocks.
-	out := make(chan dialOutcome, 1)
+	// at any stage. The channel is unbuffered: the send completes only when
+	// the select below receives it; if ctx is canceled first, the goroutine
+	// closes the dial result itself, so the connection never leaks.
+	out := make(chan dialOutcome)
 	go func() {
 		conn, resp, err := dialer.DialContext(ctx, wsURL, nil)
-		out <- dialOutcome{conn: conn, resp: resp, err: err}
+		select {
+		case out <- dialOutcome{conn: conn, resp: resp, err: err}:
+		case <-ctx.Done():
+			closeDialOutcome(conn, resp)
+		}
 	}()
 
 	select {
 	case <-ctx.Done():
-		return ProbeResult{Latency: time.Since(start), Err: normalizeErr(wsURL, ctx.Err())}
+		return ProbeResult{Latency: time.Since(start), Err: normalizeErr(wsURL, timeout, ctx.Err())}
 	case o := <-out:
 		if o.err != nil {
+			if o.conn != nil {
+				_ = o.conn.Close()
+			}
 			if o.resp != nil {
 				// Server answered with an HTTP error status: not a gateway
 				// (or a closed endpoint). Drain and close the body.
@@ -127,7 +136,7 @@ func ProbeWS(ctx context.Context, wsURL string, timeout time.Duration) ProbeResu
 					Err:     fmt.Errorf("ws probe %s: server answered %s, not a websocket gateway", wsURL, o.resp.Status),
 				}
 			}
-			return ProbeResult{Latency: time.Since(start), Err: normalizeErr(wsURL, o.err)}
+			return ProbeResult{Latency: time.Since(start), Err: normalizeErr(wsURL, timeout, o.err)}
 		}
 		_ = o.conn.Close()
 		return ProbeResult{Alive: true, Latency: time.Since(start)}
@@ -167,15 +176,29 @@ func Discover(ctx context.Context, targets []Target, timeout time.Duration) []Di
 	return alive
 }
 
+// closeDialOutcome releases the resources of a dial result that nobody will
+// read anymore (ctx canceled): the connection and the HTTP response body.
+func closeDialOutcome(conn *websocket.Conn, resp *http.Response) {
+	if conn != nil {
+		_ = conn.Close()
+	}
+	if resp != nil && resp.Body != nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+}
+
 // normalizeErr converts transport errors into readable, context-bound messages.
-func normalizeErr(target string, err error) error {
+// timeout is the effective probe timeout reported in timeout errors (the
+// caller's value, not the DefaultTimeout constant — review T1 M1).
+func normalizeErr(target string, timeout time.Duration, err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {
 		err = urlErr.Err
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
-		return fmt.Errorf("probe %s: timeout after %v", target, DefaultTimeout)
+		return fmt.Errorf("probe %s: timeout after %v", target, timeout)
 	}
 	if errors.Is(err, context.Canceled) {
 		return fmt.Errorf("probe %s: %w", target, err)

@@ -577,6 +577,9 @@ func (s *chatStream) pump(reqID string, params map[string]any) {
 		}
 
 		// seq-монотонность: событие с seq не больше последнего — пропуск.
+		// Равенство тоже отбрасывается (строже буквы брифа «меньше
+		// последнего») — осознанная дедупликация повторов (ревью
+		// Task 4 M2).
 		seq := ev.Seq
 		if seq == nil {
 			seq = f.Seq
@@ -788,6 +791,9 @@ func mapSession(raw json.RawMessage) (adapter.SessionInfo, bool) {
 }
 
 // rawStringValue приводит JSON-значение к строке (string или число).
+// Числа приводятся намеренно (ревью Task 4 M1): бриф говорит о
+// «строковых» значениях, но толерантность безопасна и не теряет данные;
+// строгий режим отклонён, чтобы не выбросить числовые id сессий/runId.
 func rawStringValue(raw json.RawMessage) string {
 	if len(raw) == 0 {
 		return ""

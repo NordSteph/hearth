@@ -27,6 +27,10 @@ func TestLoad_AdaptersStructuredFull(t *testing.T) {
     {"type": "openclaw", "name": "OpenClaw", "base_url": "ws://127.0.0.1:18789", "token_env": "HEARTH_OPENCLAW_TOKEN"}
   ]
 }`)
+	// Neutralize env overrides: applyDefaults replaces the config's
+	// base_url with environment values unconditionally (review Task 5).
+	t.Setenv("HEARTH_HERMES_BASE_URL", "")
+	t.Setenv("HEARTH_OPENCLAW_BASE_URL", "")
 	cfg, err := Load()
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -182,6 +186,9 @@ func TestLoad_AdaptersUnknownField(t *testing.T) {
 func TestSaveLoad_AdaptersStructuredRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	overrideDataDir(t, dir)
+	// Neutralize env overrides so the round trip compares config values.
+	t.Setenv("HEARTH_HERMES_BASE_URL", "")
+	t.Setenv("HEARTH_OPENCLAW_BASE_URL", "")
 	cfg, err := Load() // defaults
 	if err != nil {
 		t.Fatalf("Load: %v", err)

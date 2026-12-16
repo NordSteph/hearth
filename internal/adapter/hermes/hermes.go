@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -260,11 +259,12 @@ func (a *Adapter) Chat(ctx context.Context, req adapter.ChatRequest) (adapter.St
 		return nil, fmt.Errorf("hermes: chat: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		// Тело ответа намеренно не читаем и не включаем в ошибку: она
+		// может уйти в удалённый UI (ревью Task 2 M1). Детали — в логах
+		// сервера; в ошибке — только статус, как в остальных методах.
 		resp.Body.Close()
 		cancel()
-		return nil, fmt.Errorf("hermes: chat: unexpected status %d: %s",
-			resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, fmt.Errorf("hermes: chat: unexpected status %d", resp.StatusCode)
 	}
 	return newSSEStream(reqCtx, cancel, resp.Body), nil
 }
@@ -330,15 +330,17 @@ func extractID(body []byte) (string, error) {
 	return "", errors.New("hermes: create session: response contains no id")
 }
 
-// rawIDString приводит id из JSON к строке (string или число).
+// rawIDString приводит id из JSON к строке (string или число). Числа
+// разбираются как json.Number: литерал сохраняется дословно, поэтому
+// гигантские integer-ид (>2^53) не теряют точность (в отличие от float64).
 func rawIDString(raw json.RawMessage) (string, error) {
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil && s != "" {
 		return s, nil
 	}
-	var n float64
-	if err := json.Unmarshal(raw, &n); err == nil {
-		return strconv.FormatFloat(n, 'f', -1, 64), nil
+	var n json.Number
+	if err := json.Unmarshal(raw, &n); err == nil && n.String() != "" {
+		return n.String(), nil
 	}
 	return "", fmt.Errorf("hermes: malformed id: %s", strings.TrimSpace(string(raw)))
 }

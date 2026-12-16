@@ -351,16 +351,19 @@ func waitResponse(conn *websocket.Conn, timeout time.Duration) (*wireFrame, erro
 	}
 }
 
-// helloPayload — содержимое payload успешного hello-ok.
+// helloPayload — содержимое payload успешного hello-ok (поля protocol и
+// auth опциональны).
 type helloPayload struct {
-	Type   string `json:"type"`
-	Auth   *struct {
+	Type     string `json:"type"`
+	Protocol int    `json:"protocol"`
+	Auth     *struct {
 		DeviceToken string `json:"deviceToken"`
 	} `json:"auth"`
 }
 
-// handleHello обрабатывает успешный ответ: проверяет type=hello-ok,
-// сохраняет deviceToken (в память и, если задан TokenPath, в файл 0600).
+// handleHello обрабатывает успешный ответ: проверяет type=hello-ok и
+// protocol (3–4, если сервер его заявил), сохраняет deviceToken (в память
+// и, если задан TokenPath, в файл 0600).
 func (c *Client) handleHello(payload json.RawMessage) error {
 	var hp helloPayload
 	if len(payload) > 0 {
@@ -370,6 +373,13 @@ func (c *Client) handleHello(payload json.RawMessage) error {
 	}
 	if hp.Type != "" && hp.Type != "hello-ok" {
 		return fmt.Errorf("openclaw: unexpected hello type %q", hp.Type)
+	}
+	// Диапазон протокола: заявленный (ненулевой) protocol обязан быть в
+	// MinProtocol..MaxProtocol. Нулевой/отсутствующий принимаем для
+	// совместимости с серверами, не заявляющим protocol (ревью Task 4 M2).
+	if hp.Protocol != 0 && (hp.Protocol < MinProtocol || hp.Protocol > MaxProtocol) {
+		return fmt.Errorf("openclaw: unsupported protocol %d (supported %d-%d)",
+			hp.Protocol, MinProtocol, MaxProtocol)
 	}
 	if hp.Auth != nil && hp.Auth.DeviceToken != "" {
 		c.mu.Lock()

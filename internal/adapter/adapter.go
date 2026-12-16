@@ -7,7 +7,10 @@ import (
 	"time"
 )
 
-// Chunk is one piece of an agent's reply.
+// Chunk is one piece of an agent's reply. Done optionally marks the final
+// chunk; the universal end-of-reply signal is the io.EOF returned by
+// Stream.Recv — consumers must treat EOF as terminal even when an adapter
+// never sets Done.
 type Chunk struct {
 	Text string
 	Done bool

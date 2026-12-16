@@ -40,7 +40,7 @@ import (
 
 const (
 	e2eHermesKeyEnv = "HEARTH_E2E_HERMES_API_KEY"
-	e2eHermesKey    = "e2e-fake-hermes-key"     // фейковый ключ, не секрет
+	e2eHermesKey    = "e2e-fake-hermes-key"    // фейковый ключ, не секрет
 	e2eGatewayToken = "e2e-fake-gateway-token" // фейковый токен gateway, не секрет
 	e2eGatewayNonce = "e2e-nonce-0123456789abcdef"
 	e2eGatewayTS    = int64(1765756800000) // фиксированный ts, детерминизм
@@ -50,13 +50,20 @@ const (
 type e2eFakeServer struct {
 	*httptest.Server
 	once sync.Once
+	// closeConns, если задан, рвёт hijacked WS-соединения:
+	// httptest.CloseClientConnections их не закрывает (обработчик остаётся
+	// блокирован на ReadJSON, клиент FIN не получает), поэтому фейковый
+	// gateway закрывает их сам — как настоящий сервис при остановке.
+	closeConns func()
 }
 
-// shutdown имитирует остановку сервиса. Сначала рвём все клиентские
-// соединения: httptest.Server.Close закрывает только idle/new-соединения и
-// ждёт завершения обработчиков, а hijacked WS-ручка держала бы Close вечно.
+// shutdown имитирует остановку сервиса: сначала рвём hijacked WS-соединения,
+// затем оставшиеся клиентские соединения, затем закрываем listener.
 func (s *e2eFakeServer) shutdown() {
 	s.once.Do(func() {
+		if s.closeConns != nil {
+			s.closeConns()
+		}
 		s.CloseClientConnections()
 		s.Close()
 	})
@@ -151,8 +158,8 @@ func newFakeHermesServer(t *testing.T) *e2eFakeServer {
 
 // e2eConnectParams — форма params connect-кадра (wire-имена как у клиента).
 type e2eConnectParams struct {
-	MinProtocol int    `json:"minProtocol"`
-	MaxProtocol int    `json:"maxProtocol"`
+	MinProtocol int `json:"minProtocol"`
+	MaxProtocol int `json:"maxProtocol"`
 	Client      struct {
 		ID       string `json:"id"`
 		Version  string `json:"version"`
@@ -233,12 +240,28 @@ func newFakeOpenClawGateway(t *testing.T) *e2eFakeServer {
 	t.Helper()
 	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
+	var mu sync.Mutex
+	var conns []*websocket.Conn
+
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		mu.Lock()
+		conns = append(conns, conn)
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			for i, c := range conns {
+				if c == conn {
+					conns = append(conns[:i], conns[i+1:]...)
+					break
+				}
+			}
+			mu.Unlock()
+			conn.Close()
+		}()
 		conn.SetReadLimit(64 << 10)
 
 		challenge := map[string]any{
@@ -331,6 +354,15 @@ func newFakeOpenClawGateway(t *testing.T) *e2eFakeServer {
 	}
 
 	srv := &e2eFakeServer{Server: httptest.NewServer(http.HandlerFunc(handler))}
+	srv.closeConns = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			// Жёсткое закрытие без close-фрейма: как обрыв процесса настоящего
+			// сервиса; graceful Close() gorilla ждала бы ответа пира.
+			_ = c.UnderlyingConn().Close()
+		}
+	}
 	t.Cleanup(srv.shutdown)
 	return srv
 }
@@ -482,4 +514,20 @@ func TestE2E_TwoAgentsOnFakeServers(t *testing.T) {
 		t.Fatal("openclaw Chat после остановки gateway: want ошибку, got nil")
 	}
 	t.Logf("openclaw Chat после остановки gateway завершился ошибкой (ожидаемо): %v", err)
+
+	// Status(openclaw) после остановки gateway должен сойтись к offline:
+	// reader-гортина заметила обрыв соединения. Короткий ополл на гонку —
+	// конвергенция занимает миллисекунды (ревью Task 6, Minor).
+	offlineDeadline := time.Now().Add(2 * time.Second)
+	for {
+		st, _ := oAgent.Status(ctx)
+		if st == "offline" {
+			break
+		}
+		if time.Now().After(offlineDeadline) {
+			t.Errorf("openclaw Status после остановки gateway = %q, want offline", st)
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }

@@ -21,6 +21,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 )
 
 const (
@@ -74,28 +75,13 @@ type identityFile struct {
 
 // LoadOrCreateIdentity читает пару из path; если файла нет — создаёт новую
 // пару и сохраняет её в файл с правами 0600. Существующий файл не
-// перезаписывается. Ошибки парсинга не содержат содержимого ключа.
+// перезаписывается: создание идёт через O_EXCL, при гонке с конкурентом
+// чужая identity перечитывается, а не затирается. Ошибки парсинга не
+// содержат содержимого ключа.
 func LoadOrCreateIdentity(path string) (*DeviceIdentity, error) {
 	data, err := os.ReadFile(path)
 	if err == nil {
-		var f identityFile
-		if jerr := json.Unmarshal(data, &f); jerr != nil {
-			return nil, fmt.Errorf("openclaw: parse identity file %s: %w", path, jerr)
-		}
-		privRaw, derr := base64.RawURLEncoding.DecodeString(f.PrivateB64)
-		if derr != nil {
-			return nil, fmt.Errorf("openclaw: decode private key from %s: %w", path, derr)
-		}
-		if len(privRaw) != ed25519.PrivateKeySize {
-			return nil, fmt.Errorf("openclaw: invalid private key size in %s", path)
-		}
-		priv := ed25519.PrivateKey(privRaw)
-		pub := priv.Public().(ed25519.PublicKey)
-		return &DeviceIdentity{
-			DeviceID:  DeviceIDHexFromRaw(pub),
-			PublicB64: base64.RawURLEncoding.EncodeToString(pub),
-			priv:      priv,
-		}, nil
+		return parseIdentityFile(path, data)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("openclaw: read identity file %s: %w", path, err)
@@ -112,7 +98,28 @@ func LoadOrCreateIdentity(path string) (*DeviceIdentity, error) {
 	if err != nil {
 		return nil, fmt.Errorf("openclaw: encode identity: %w", err)
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	// O_EXCL: атомарные «проверить, что файла нет, и создать». Если
+	// конкурент уже создал файл — не затираем его identity, а
+	// перечитываем (короткие ретраи: запись конкурента может быть ещё
+	// не завершена).
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		var lastErr error
+		for i := 0; i < 5; i++ {
+			time.Sleep(50 * time.Millisecond)
+			data, rerr := os.ReadFile(path)
+			if rerr != nil {
+				lastErr = fmt.Errorf("openclaw: read identity file %s: %w", path, rerr)
+				continue
+			}
+			idf, perr := parseIdentityFile(path, data)
+			if perr == nil {
+				return idf, nil
+			}
+			lastErr = perr // файл дописывается конкурентом — повтор
+		}
+		return nil, lastErr
+	}
 	if err != nil {
 		return nil, fmt.Errorf("openclaw: create identity file %s: %w", path, err)
 	}
@@ -124,6 +131,28 @@ func LoadOrCreateIdentity(path string) (*DeviceIdentity, error) {
 		return nil, fmt.Errorf("openclaw: close identity file %s: %w", path, cerr)
 	}
 	return id, nil
+}
+
+// parseIdentityFile разбирает JSON-файл identity в DeviceIdentity.
+func parseIdentityFile(path string, data []byte) (*DeviceIdentity, error) {
+	var f identityFile
+	if err := json.Unmarshal(data, &f); err != nil {
+		return nil, fmt.Errorf("openclaw: parse identity file %s: %w", path, err)
+	}
+	privRaw, err := base64.RawURLEncoding.DecodeString(f.PrivateB64)
+	if err != nil {
+		return nil, fmt.Errorf("openclaw: decode private key from %s: %w", path, err)
+	}
+	if len(privRaw) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("openclaw: invalid private key size in %s", path)
+	}
+	priv := ed25519.PrivateKey(privRaw)
+	pub := priv.Public().(ed25519.PublicKey)
+	return &DeviceIdentity{
+		DeviceID:  DeviceIDHexFromRaw(pub),
+		PublicB64: base64.RawURLEncoding.EncodeToString(pub),
+		priv:      priv,
+	}, nil
 }
 
 // SignPayload подписывает payload приватным ключом устройства и возвращает
