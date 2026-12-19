@@ -52,8 +52,38 @@ type Server struct {
 	store    *store.Store
 	cfg      *config.Config
 
-	mu     sync.Mutex
-	holder *heldCode
+	mu           sync.Mutex
+	holder       *heldCode
+	tunnelStatus func() TunnelStatus
+}
+
+// TunnelStatus — состояние туннеля в статус-API (фаза 3). Status:
+// "disabled" (туннель выключен — дефолт), иначе строковое представление
+// tunnel.Status: "starting"/"online"/"error"/"stopped". URL — публичный
+// trycloudflare-адрес (пуст до выхода туннеля в online).
+type TunnelStatus struct {
+	Status string `json:"status"`
+	URL    string `json:"url"`
+}
+
+// SetTunnelStatus регистрирует провайдер состояния туннеля для статус-API.
+// Без провайдера (или до его установки) API отдаёт "disabled" — поведение
+// фаза-1/2 демона не меняется.
+func (s *Server) SetTunnelStatus(fn func() TunnelStatus) {
+	s.mu.Lock()
+	s.tunnelStatus = fn
+	s.mu.Unlock()
+}
+
+// currentTunnelStatus — потокобезопасное чтение провайдера.
+func (s *Server) currentTunnelStatus() TunnelStatus {
+	s.mu.Lock()
+	fn := s.tunnelStatus
+	s.mu.Unlock()
+	if fn == nil {
+		return TunnelStatus{Status: "disabled"}
+	}
+	return fn()
 }
 
 // New создаёт сервер. Зависимости передаются готовыми (собираются в cmd/hearthd).
@@ -270,6 +300,7 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"agents":  s.agentViews(r),
 		"devices": s.deviceViews(),
+		"tunnel":  s.currentTunnelStatus(),
 	})
 }
 

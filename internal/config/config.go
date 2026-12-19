@@ -16,8 +16,10 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -54,6 +56,20 @@ type AdapterEntry struct {
 	TokenEnv  string `json:"token_env,omitempty"`  // openclaw: ENV name with gateway token
 }
 
+// TunnelConfig is the phase-3 "tunnel" section: a cloudflared quick tunnel
+// (trycloudflare) that gives the daemon public access. Disabled by default:
+// without it the daemon behaves exactly as before phase 3.
+type TunnelConfig struct {
+	// Enabled turns the tunnel on. Default false.
+	Enabled bool `json:"enabled"`
+	// BinPath optionally points at a pre-installed cloudflared binary.
+	// When empty, the daemon downloads the pinned release into the data dir.
+	BinPath string `json:"bin_path,omitempty"`
+	// LocalPort is the local HTTP port the tunnel exposes. Default: the
+	// daemon's listen port (parsed from ListenAddr).
+	LocalPort int `json:"local_port,omitempty"`
+}
+
 // Config is the on-disk hearthd configuration.
 type Config struct {
 	ListenAddr string `json:"listen_addr"`
@@ -64,6 +80,8 @@ type Config struct {
 	Adapters []string `json:"adapters"`
 	// Agents is the structured phase-2 view of the same section.
 	Agents []AdapterEntry `json:"-"`
+	// Tunnel is the phase-3 cloudflared quick-tunnel section.
+	Tunnel TunnelConfig `json:"tunnel"`
 }
 
 // UnmarshalJSON accepts both the legacy string list and the structured
@@ -74,6 +92,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		ListenAddr string          `json:"listen_addr"`
 		DataDir    string          `json:"data_dir"`
 		Adapters   json.RawMessage `json:"adapters"`
+		Tunnel     json.RawMessage `json:"tunnel"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -90,6 +109,12 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	}
 	c.Agents = entries
 	c.Adapters = adapterTypeNames(entries)
+
+	tunnelCfg, err := parseTunnel(raw.Tunnel)
+	if err != nil {
+		return err
+	}
+	c.Tunnel = tunnelCfg
 	return nil
 }
 
@@ -111,10 +136,12 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		ListenAddr string         `json:"listen_addr"`
 		DataDir    string         `json:"data_dir"`
 		Adapters   []AdapterEntry `json:"adapters"`
+		Tunnel     TunnelConfig   `json:"tunnel"`
 	}{
 		ListenAddr: c.ListenAddr,
 		DataDir:    c.DataDir,
 		Adapters:   agents,
+		Tunnel:     c.Tunnel,
 	}
 	return json.MarshalIndent(out, "", "  ")
 }
@@ -158,6 +185,37 @@ var adapterEntryFields = map[string]bool{
 	"base_url":    true,
 	"api_key_env": true,
 	"token_env":   true,
+}
+
+// tunnelFields are the only keys allowed inside the "tunnel" object.
+var tunnelFields = map[string]bool{
+	"enabled":    true,
+	"bin_path":   true,
+	"local_port": true,
+}
+
+// parseTunnel decodes the raw "tunnel" value. A missing or null section is
+// valid: the tunnel stays disabled (phase-3 default). Unknown fields are
+// rejected like elsewhere in this file.
+func parseTunnel(raw json.RawMessage) (TunnelConfig, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return TunnelConfig{}, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return TunnelConfig{}, fmt.Errorf("tunnel: expected an object: %w", err)
+	}
+	for k := range fields {
+		if !tunnelFields[k] {
+			return TunnelConfig{}, fmt.Errorf("tunnel: unknown field %q (allowed: enabled, bin_path, local_port)", k)
+		}
+	}
+	var tc TunnelConfig
+	if err := json.Unmarshal(raw, &tc); err != nil {
+		return TunnelConfig{}, fmt.Errorf("tunnel: %w", err)
+	}
+	return tc, nil
 }
 
 func parseAdapterEntry(idx int, raw json.RawMessage) (AdapterEntry, error) {
@@ -319,7 +377,36 @@ func (c *Config) applyDefaults() error {
 		}
 	}
 	c.Adapters = adapterTypeNames(c.Agents)
+
+	// tunnel.local_port defaults to the daemon's listen port; the range is
+	// validated even when the tunnel stays disabled so a bad config fails
+	// early at Load instead of at tunnel start.
+	if c.Tunnel.LocalPort == 0 {
+		if port, err := ListenPort(c.ListenAddr); err == nil {
+			c.Tunnel.LocalPort = port
+		}
+	}
+	if c.Tunnel.LocalPort < 0 || c.Tunnel.LocalPort > 65535 {
+		return fmt.Errorf("tunnel.local_port %d out of range (1-65535)", c.Tunnel.LocalPort)
+	}
 	return nil
+}
+
+// ListenPort extracts the TCP port from a listen address such as
+// "127.0.0.1:8787". It is used to default tunnel.local_port.
+func ListenPort(addr string) (int, error) {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return 0, fmt.Errorf("listen addr %q: %w", addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil {
+		return 0, fmt.Errorf("listen addr %q: %w", addr, err)
+	}
+	if port < 1 || port > 65535 {
+		return 0, fmt.Errorf("listen port %d out of range (1-65535)", port)
+	}
+	return port, nil
 }
 
 // Save writes the configuration as indented JSON, creating the data

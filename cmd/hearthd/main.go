@@ -12,6 +12,12 @@
 // Graceful shutdown (controller ruling, Task 7): SIGINT/SIGTERM trigger
 // http.Server.Shutdown with a ~5s timeout, then store.Close() runs and
 // the process exits 0.
+//
+// Phase 3 (Task 2): the cloudflared quick tunnel is wired from the
+// "tunnel" config section (disabled by default). The pinned binary is
+// downloaded and cached by internal/tunnel/bin; a tunnel failure is logged
+// and surfaced via the "tunnel" field of GET /api/server/state without
+// crashing the daemon.
 package main
 
 import (
@@ -102,6 +108,13 @@ func run() error {
 	if err := bootstrapOwner(ps, srv, st); err != nil {
 		return err
 	}
+
+	// Phase 3: cloudflared quick tunnel (tunnel.enabled, default off).
+	// A tunnel failure never crashes the daemon; the state is visible via
+	// GET /api/server/state (field "tunnel"). stopTunnel runs on shutdown.
+	tunnelStatus, stopTunnel := startTunnel(cfg, log.Printf)
+	srv.SetTunnelStatus(tunnelStatus)
+	defer stopTunnel()
 
 	httpSrv := &http.Server{
 		Addr:    cfg.ListenAddr,
