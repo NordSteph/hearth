@@ -67,3 +67,57 @@ func TestSaveLoad_RoundTrip(t *testing.T) {
 		t.Errorf("Adapters after round trip = %v, want [mock]", cfg2.Adapters)
 	}
 }
+
+// TestTunnelBeaconPortDefault: when beacon_port is absent, Load defaults
+// it to 51821 (phase-3 task 4). The first Load only creates the default
+// file; defaults are applied on the second one.
+func TestTunnelBeaconPortDefault(t *testing.T) {
+	dir := t.TempDir()
+	overrideDataDir(t, dir)
+
+	if _, err := Load(); err != nil {
+		t.Fatalf("first Load() error = %v", err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("second Load() error = %v", err)
+	}
+	if cfg.Tunnel.BeaconPort != 51821 {
+		t.Errorf("BeaconPort = %d, want 51821", cfg.Tunnel.BeaconPort)
+	}
+}
+
+// TestTunnelBeaconPortCustom: an explicit beacon_port is accepted and
+// survives a save/load round trip.
+func TestTunnelBeaconPortCustom(t *testing.T) {
+	writeConfigFile(t, `{"listen_addr":"127.0.0.1:8787","adapters":["mock"],"tunnel":{"enabled":true,"beacon_port":12345}}`)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Tunnel.BeaconPort != 12345 {
+		t.Errorf("BeaconPort = %d, want 12345", cfg.Tunnel.BeaconPort)
+	}
+
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	cfg2, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save error = %v", err)
+	}
+	if cfg2.Tunnel.BeaconPort != 12345 {
+		t.Errorf("BeaconPort after round trip = %d, want 12345", cfg2.Tunnel.BeaconPort)
+	}
+}
+
+// TestTunnelBeaconPortOutOfRange: a beacon_port outside 1-65535 fails
+// Load early, like local_port (phase-3 task 4).
+func TestTunnelBeaconPortOutOfRange(t *testing.T) {
+	writeConfigFile(t, `{"listen_addr":"127.0.0.1:8787","adapters":["mock"],"tunnel":{"enabled":true,"beacon_port":70000}}`)
+
+	if _, err := Load(); err == nil {
+		t.Fatal("Load() with beacon_port 70000: want error, got nil")
+	}
+}

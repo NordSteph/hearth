@@ -497,6 +497,30 @@ func (h *Hub) BroadcastURL(url string) {
 	}
 }
 
+// BroadcastTunnelURL sends tunnel.url — the daemon's public tunnel URL —
+// to every authenticated connection (phase-3 task 4). Called when the
+// cloudflared URL changes, paired with the LAN UDP beacon so both remote
+// and local clients learn the current address.
+func (h *Hub) BroadcastTunnelURL(url string) {
+	h.mu.Lock()
+	clients := make([]*client, 0, len(h.clients))
+	for c := range h.clients {
+		clients = append(clients, c)
+	}
+	h.mu.Unlock()
+
+	data, err := json.Marshal(tunnelURLMsg{Type: msgTunnelURL, URL: url})
+	if err != nil {
+		return
+	}
+	for _, c := range clients {
+		select {
+		case c.send <- data:
+		case <-c.done:
+		}
+	}
+}
+
 // newSessionID returns a random 32-char hex session id.
 func newSessionID() (string, error) {
 	buf := make([]byte, 16)

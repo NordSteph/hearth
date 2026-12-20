@@ -99,7 +99,7 @@ func TestSaveLoad_TunnelRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load: %v", err)
 	}
-	cfg.Tunnel = TunnelConfig{Enabled: true, BinPath: "C:/x/cloudflared.exe", LocalPort: 9191}
+	cfg.Tunnel = TunnelConfig{Enabled: true, BinPath: "C:/x/cloudflared.exe", LocalPort: 9191, BeaconPort: 51821}
 	if err := cfg.Save(); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestSaveLoad_TunnelRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load after Save: %v", err)
 	}
-	if cfg2.Tunnel != (TunnelConfig{Enabled: true, BinPath: "C:/x/cloudflared.exe", LocalPort: 9191}) {
+	if cfg2.Tunnel != (TunnelConfig{Enabled: true, BinPath: "C:/x/cloudflared.exe", LocalPort: 9191, BeaconPort: 51821}) {
 		t.Errorf("round trip lost the tunnel section: %+v", cfg2.Tunnel)
 	}
 }
