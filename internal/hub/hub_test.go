@@ -566,3 +566,37 @@ func TestBroadcastURL(t *testing.T) {
 		}
 	}
 }
+
+// TestBroadcastTunnelURL: BroadcastTunnelURL доставляет сообщение
+// tunnel.url с публичным URL туннеля всем аутентифицированным
+// подключениям (фаза 3, задача 4).
+func TestBroadcastTunnelURL(t *testing.T) {
+	env := newTestEnv(t)
+	ocode, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcode, _, err := env.pair.NewCode(store.RoleDevice, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cO := dial(t, env)
+	oToken, _, _ := pairDevice(t, cO, ocode, "laptop")
+	authDevice(t, cO, oToken)
+	cD := dial(t, env)
+	dToken, _, _ := pairDevice(t, cD, dcode, "phone")
+	authDevice(t, cD, dToken)
+
+	env.hub.BroadcastTunnelURL("https://abc-xyz.trycloudflare.com")
+
+	for i, c := range []*websocket.Conn{cO, cD} {
+		m := readMsg(t, c)
+		if m["type"] != "tunnel.url" {
+			t.Fatalf("conn %d: want tunnel.url, got %v", i, m)
+		}
+		assertKeys(t, m, "type", "url")
+		if strField(t, m, "url") != "https://abc-xyz.trycloudflare.com" {
+			t.Fatalf("conn %d: url = %v", i, m["url"])
+		}
+	}
+}

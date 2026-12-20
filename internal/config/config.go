@@ -26,6 +26,9 @@ import (
 const (
 	defaultListenAddr = "127.0.0.1:8787"
 	configFileName    = "config.json"
+	// defaultBeaconPort is the UDP port of the LAN beacon ("HEARTH1 <url>");
+	// mirrors beacon.DefaultPort (phase-3 task 4).
+	defaultBeaconPort = 51821
 )
 
 // Adapter type names understood by the daemon.
@@ -68,6 +71,10 @@ type TunnelConfig struct {
 	// LocalPort is the local HTTP port the tunnel exposes. Default: the
 	// daemon's listen port (parsed from ListenAddr).
 	LocalPort int `json:"local_port,omitempty"`
+	// BeaconPort is the UDP port of the LAN beacon that advertises the
+	// public tunnel URL on the local network ("HEARTH1 <url>", phase-3
+	// task 4). Default 51821; validated even while the tunnel is disabled.
+	BeaconPort int `json:"beacon_port,omitempty"`
 }
 
 // Config is the on-disk hearthd configuration.
@@ -189,9 +196,10 @@ var adapterEntryFields = map[string]bool{
 
 // tunnelFields are the only keys allowed inside the "tunnel" object.
 var tunnelFields = map[string]bool{
-	"enabled":    true,
-	"bin_path":   true,
-	"local_port": true,
+	"enabled":     true,
+	"bin_path":    true,
+	"local_port":  true,
+	"beacon_port": true,
 }
 
 // parseTunnel decodes the raw "tunnel" value. A missing or null section is
@@ -208,7 +216,7 @@ func parseTunnel(raw json.RawMessage) (TunnelConfig, error) {
 	}
 	for k := range fields {
 		if !tunnelFields[k] {
-			return TunnelConfig{}, fmt.Errorf("tunnel: unknown field %q (allowed: enabled, bin_path, local_port)", k)
+			return TunnelConfig{}, fmt.Errorf("tunnel: unknown field %q (allowed: enabled, bin_path, local_port, beacon_port)", k)
 		}
 	}
 	var tc TunnelConfig
@@ -388,6 +396,15 @@ func (c *Config) applyDefaults() error {
 	}
 	if c.Tunnel.LocalPort < 0 || c.Tunnel.LocalPort > 65535 {
 		return fmt.Errorf("tunnel.local_port %d out of range (1-65535)", c.Tunnel.LocalPort)
+	}
+
+	// tunnel.beacon_port defaults to the fixed LAN beacon port; same policy
+	// as local_port: validated even while the tunnel is disabled (task 4).
+	if c.Tunnel.BeaconPort == 0 {
+		c.Tunnel.BeaconPort = defaultBeaconPort
+	}
+	if c.Tunnel.BeaconPort < 1 || c.Tunnel.BeaconPort > 65535 {
+		return fmt.Errorf("tunnel.beacon_port %d out of range (1-65535)", c.Tunnel.BeaconPort)
 	}
 	return nil
 }

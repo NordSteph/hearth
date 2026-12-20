@@ -33,6 +33,7 @@ import "time"
 //	device.revoke.ok{req_id}
 //	device.revoke.err{error}
 //	server.url{url}
+//	tunnel.url{url}             (phase-3 task 4: public tunnel URL)
 
 // Message type strings (both directions; inbound and outbound types with
 // the same name, e.g. agents.list, share the constant).
@@ -57,6 +58,7 @@ const (
 	msgDeviceRevokeOK  = "device.revoke.ok"
 	msgDeviceRevokeErr = "device.revoke.err"
 	msgServerURL       = "server.url"
+	msgTunnelURL       = "tunnel.url"
 )
 
 // envelope is the union of all inbound message fields; the "type" field
@@ -186,6 +188,15 @@ type deviceRevokeErrMsg struct {
 // serverURLMsg broadcasts the daemon's WebSocket URL (phase-3 stub; in
 // phase 1 it is sent to all authenticated connections on BroadcastURL).
 type serverURLMsg struct {
+	Type string `json:"type"`
+	URL  string `json:"url"`
+}
+
+// tunnelURLMsg carries the daemon's public tunnel URL (phase-3 task 4).
+// Sent to all authenticated connections on BroadcastTunnelURL whenever
+// the trycloudflare URL changes, so clients learn the current address
+// (paired with the LAN UDP beacon).
+type tunnelURLMsg struct {
 	Type string `json:"type"`
 	URL  string `json:"url"`
 }
