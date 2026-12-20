@@ -18,6 +18,9 @@ const (
 	secondURL     = "https://other-random-words.trycloudflare.com"
 	secondURLLine = "2025-01-01T00:00:00Z INF |  " + secondURL + "  |"
 	noiseLine     = "2025-01-01T00:00:00Z INF Registered tunnel connection connIndex=0"
+
+	// fakeProcPID — pid, который фейковый процесс сообщает через PID().
+	fakeProcPID = 4242
 )
 
 // errFakeKilled — причину выхода фейкового процесса после Kill().
@@ -27,6 +30,7 @@ var errFakeKilled = errors.New("fake process killed")
 // строки stderr и когда процесс завершится.
 type fakeProc struct {
 	onLine func(string)
+	pid    int // pid, сообщаемый через PID()
 
 	once    sync.Once
 	mu      sync.Mutex
@@ -39,8 +43,12 @@ type fakeProc struct {
 }
 
 func newFakeProc(onLine func(string)) *fakeProc {
-	return &fakeProc{onLine: onLine, exitCh: make(chan struct{}), doneCh: make(chan struct{})}
+	return &fakeProc{onLine: onLine, pid: fakeProcPID, exitCh: make(chan struct{}), doneCh: make(chan struct{})}
 }
+
+// PID возвращает pid фейкового процесса (для сохранения состояния и
+// переподдержания после рестарта демона).
+func (p *fakeProc) PID() int { return p.pid }
 
 // Emit передаёт строку stderr менеджеру.
 func (p *fakeProc) Emit(line string) { p.onLine(line) }
@@ -74,7 +82,7 @@ func (p *fakeProc) Wait() error {
 	return err
 }
 
-func (p *fakeProc) kills() int      { return int(atomic.LoadInt32(&p.killCount)) }
+func (p *fakeProc) kills() int { return int(atomic.LoadInt32(&p.killCount)) }
 func (p *fakeProc) waited() bool {
 	select {
 	case <-p.doneCh:

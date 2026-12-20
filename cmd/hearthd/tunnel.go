@@ -114,6 +114,10 @@ func startTunnel(cfg *config.Config, logf func(format string, args ...any), opts
 
 		mgrOpts := append([]tunnel.Option{
 			tunnel.WithLauncher(tunnel.ExecLauncher{Bin: binPath}),
+			// Состояние туннеля (URL + pid) — для переподдержания после
+			// рестарта демона: живой «осиротевший» cloudflared переживает
+			// перезапуск вместе со своим trycloudflare-URL (фаза 3, задача 3).
+			tunnel.WithStateFile(filepath.Join(cfg.DataDir, "tunnel.json")),
 		}, opts...)
 		mgr := tunnel.New(cfg.Tunnel.LocalPort, mgrOpts...)
 		mgr.OnURLChange(func(url string) {

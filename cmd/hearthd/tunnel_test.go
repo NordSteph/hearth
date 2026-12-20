@@ -2,8 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -40,11 +43,38 @@ type fakeProcess struct {
 	done chan struct{}
 }
 
+// PID — pid фейкового процесса (для сохранения состояния туннеля).
+func (p *fakeProcess) PID() int { return 4242 }
+
 func (p *fakeProcess) Wait() error { <-p.done; return nil }
 
 func (p *fakeProcess) Kill() error {
 	p.once.Do(func() { close(p.done) })
 	return nil
+}
+
+// bombLauncher — Launcher, падение теста при любом вызове Launch. В сценарии
+// переподдержания новый туннель запускать нельзя.
+type bombLauncher struct{ t *testing.T }
+
+func (b bombLauncher) Launch(context.Context, string, func(string)) (tunnel.Process, error) {
+	b.t.Errorf("Launch вызван: туннель должен переподключаться, а не запускаться заново")
+	return nil, errors.New("bomb launcher called")
+}
+
+// readTunnelStateFile читает tunnel.json из data-каталога демона;
+// nil — файла нет.
+func readTunnelStateFile(t *testing.T, path string) *tunnel.TunnelState {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var st tunnel.TunnelState
+	if err := json.Unmarshal(data, &st); err != nil {
+		t.Fatalf("разбор tunnel.json: %v", err)
+	}
+	return &st
 }
 
 // logCapture перехватывает строки лога (под мьютексом — горутина туннеля
@@ -169,4 +199,81 @@ func TestStartTunnel_MissingPortReported(t *testing.T) {
 	statusFn, stopFn := startTunnel(cfg, logs.printf)
 	defer stopFn()
 	waitTunnelStatus(t, statusFn, "error", "")
+}
+
+// TestStartTunnel_PersistsStateFile: после первого URL состояние туннеля
+// (URL + PID процесса) сохраняется в tunnel.json — это включает переподдержание
+// после рестарта демона (фаза 3, задача 3).
+func TestStartTunnel_PersistsStateFile(t *testing.T) {
+	dir := t.TempDir()
+	cfg := &config.Config{
+		ListenAddr: "127.0.0.1:8787",
+		DataDir:    dir,
+		Tunnel:     config.TunnelConfig{Enabled: true, BinPath: "fake-cloudflared", LocalPort: 8787},
+	}
+	logs := &logCapture{}
+	opts := append(testTunnelOpts(), tunnel.WithLauncher(fakeLauncher{url: "abc-xyz.trycloudflare.com"}))
+	statusFn, stopFn := startTunnel(cfg, logs.printf, opts...)
+	defer stopFn()
+
+	waitTunnelStatus(t, statusFn, "online", "https://abc-xyz.trycloudflare.com")
+
+	// Файл состояния обязан появиться вскоре после получения URL.
+	var st *tunnel.TunnelState
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && st == nil {
+		st = readTunnelStateFile(t, filepath.Join(dir, "tunnel.json"))
+		if st == nil {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if st == nil {
+		t.Fatal("tunnel.json не записан")
+	}
+	if st.URL != "https://abc-xyz.trycloudflare.com" {
+		t.Errorf("state URL = %q", st.URL)
+	}
+	if st.PID != 4242 {
+		t.Errorf("state PID = %d, want 4242 (fakeProcess.PID)", st.PID)
+	}
+	if st.StartedAt.IsZero() {
+		t.Error("state started_at нулевой")
+	}
+}
+
+// TestStartTunnel_ReattachKeepsURL: после «рестарта» демона (tunnel.json уже
+// лежит, процесс жив) демон обязан переподключиться к «осиротевшему»
+// cloudflared и сохранить прежний URL, не запуская новый процесс.
+func TestStartTunnel_ReattachKeepsURL(t *testing.T) {
+	dir := t.TempDir()
+	st := tunnel.TunnelState{
+		PID:       os.Getpid(), // «осиротевший» cloudflared = сам тест-процесс
+		URL:       "https://keep-me.trycloudflare.com",
+		StartedAt: time.Now().UTC(),
+	}
+	data, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tunnel.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		ListenAddr: "127.0.0.1:8787",
+		DataDir:    dir,
+		Tunnel:     config.TunnelConfig{Enabled: true, BinPath: "fake-cloudflared", LocalPort: 8787},
+	}
+	logs := &logCapture{}
+	opts := append(testTunnelOpts(), tunnel.WithLauncher(bombLauncher{t}))
+	statusFn, stopFn := startTunnel(cfg, logs.printf, opts...)
+	defer stopFn()
+
+	waitTunnelStatus(t, statusFn, "online", "https://keep-me.trycloudflare.com")
+	if !logs.contains("keep-me.trycloudflare.com") {
+		t.Errorf("переподключённый URL не залогирован: %v", logs.lines)
+	}
+
+	stopFn()
+	waitTunnelStatus(t, statusFn, "stopped", "")
 }

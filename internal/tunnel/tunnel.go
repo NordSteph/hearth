@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"math/rand"
 	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 )
@@ -74,6 +76,10 @@ type Launcher interface {
 
 // Process is a running tunnel process.
 type Process interface {
+	// PID returns the OS pid of the process (0 if unknown). It is used to
+	// persist tunnel state so a later daemon run can reattach to an
+	// orphaned cloudflared instead of starting a new tunnel.
+	PID() int
 	Wait() error
 	Kill() error
 }
@@ -118,6 +124,14 @@ type execProcess struct {
 
 func (p *execProcess) Wait() error { return p.cmd.Wait() }
 
+// PID returns the OS pid of the process, or 0 if it never started.
+func (p *execProcess) PID() int {
+	if p.cmd == nil || p.cmd.Process == nil {
+		return 0
+	}
+	return p.cmd.Process.Pid
+}
+
 func (p *execProcess) Kill() error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -157,6 +171,27 @@ func WithJitter(fn func(d time.Duration) time.Duration) Option {
 	return func(m *manager) { m.jitter = fn }
 }
 
+// WithStateFile enables persistence of the tunnel URL and process pid so a
+// restarted daemon can reattach to an orphaned cloudflared and keep the
+// same trycloudflare URL (фаза 3, задача 3). Empty — persistence disabled.
+func WithStateFile(path string) Option { return func(m *manager) { m.stateFile = path } }
+
+// WithProcessAlive replaces the "is this pid alive" probe (tests inject a fake).
+func WithProcessAlive(fn func(pid int) bool) Option {
+	return func(m *manager) { m.processAlive = fn }
+}
+
+// WithProcessName replaces the process-name lookup (tests inject a fake).
+func WithProcessName(fn func(pid int) string) Option {
+	return func(m *manager) { m.processName = fn }
+}
+
+// WithReattachInterval sets how often a reattached orphan process is
+// re-checked for liveness. Defaults to 30s.
+func WithReattachInterval(d time.Duration) Option {
+	return func(m *manager) { m.reattachInterval = d }
+}
+
 // Manager supervises a cloudflared quick tunnel process.
 type Manager struct {
 	m *manager
@@ -171,6 +206,13 @@ type manager struct {
 	sleep       func(ctx context.Context, d time.Duration) error
 	jitter      func(d time.Duration) time.Duration
 
+	// Переподдержание после рестарта (фаза 3, задача 3).
+	stateFile        string
+	processAlive     func(pid int) bool
+	processName      func(pid int) string
+	processKill      func(pid int) error
+	reattachInterval time.Duration
+
 	mu      sync.Mutex
 	status  Status
 	url     string
@@ -181,6 +223,11 @@ type manager struct {
 	supDone chan struct{}
 	running bool
 	stopReq bool
+
+	// Состояние текущего процесса (под mu):
+	reattached bool   // процесс унаследован от предыдущего запуска демона
+	curPID     int    // OS pid текущего процесса (0 — неизвестен)
+	pendingURL string // URL, пойманный до того, как стал известен curPID
 }
 
 // New creates a Manager. port is the local HTTP port the tunnel exposes.
@@ -204,6 +251,10 @@ func New(port int, opts ...Option) *Manager {
 		jitter: func(d time.Duration) time.Duration {
 			return time.Duration(rand.Int63n(int64(d)/2 + 1))
 		},
+		processAlive:     DefaultProcessAlive,
+		processName:      DefaultProcessName,
+		processKill:      DefaultProcessKill,
+		reattachInterval: 30 * time.Second,
 	}
 	for _, opt := range opts {
 		opt(m)
@@ -245,6 +296,11 @@ func (mg *Manager) OnURLChange(cb func(url string)) {
 // returned immediately) and runs the supervision loop in a goroutine.
 // The provided context cancels supervision. Start returns ErrRunning if
 // supervision is already active.
+//
+// Before launching, Start tries to reattach to an orphaned cloudflared
+// recorded in the state file (previous daemon run): if that process is
+// still alive and its URL is valid, the tunnel is adopted as-is and the
+// same trycloudflare URL is kept.
 func (mg *Manager) Start(ctx context.Context) error {
 	m := mg.m
 	m.mu.Lock()
@@ -257,16 +313,34 @@ func (mg *Manager) Start(ctx context.Context) error {
 	m.url = ""
 	m.lastErr = nil
 	m.stopReq = false
+	m.reattached = false
+	m.curPID = 0
+	m.pendingURL = ""
 	sctx, cancel := context.WithCancel(ctx)
 	m.cancel = cancel
 	m.supDone = make(chan struct{})
+	m.mu.Unlock()
+
+	if m.tryReattach(sctx) {
+		return nil
+	}
+	if err := m.launchSupervise(sctx); err != nil {
+		cancel()
+		return err
+	}
+	return nil
+}
+
+// launchSupervise starts a fresh tunnel process and hands it to the
+// supervision loop. The per-launch id guards against stale stderr lines.
+func (m *manager) launchSupervise(sctx context.Context) error {
+	m.mu.Lock()
 	m.procID++
 	id := m.procID
 	m.mu.Unlock()
 
 	proc, err := m.launcher.Launch(sctx, m.targetURL, func(line string) { m.handleLine(line, id) })
 	if err != nil {
-		cancel()
 		m.mu.Lock()
 		m.lastErr = err
 		m.status = StatusError
@@ -275,8 +349,95 @@ func (mg *Manager) Start(ctx context.Context) error {
 		return err
 	}
 
+	m.mu.Lock()
+	m.curPID = proc.PID()
+	if m.pendingURL != "" && m.stateFile != "" {
+		_ = saveState(m.stateFile, TunnelState{PID: m.curPID, URL: m.pendingURL, StartedAt: time.Now().UTC()})
+		m.pendingURL = ""
+	}
+	m.mu.Unlock()
+
 	go m.supervise(sctx, proc, id)
 	return nil
+}
+
+// tryReattach adopts an orphaned cloudflared from a previous daemon run:
+// the state file must hold a valid trycloudflare URL and the recorded pid
+// must still be alive. Returns true when the tunnel is now online with the
+// saved URL; a stale or corrupt state file is deleted either way.
+func (m *manager) tryReattach(sctx context.Context) bool {
+	if m.stateFile == "" {
+		return false
+	}
+	st, err := loadState(m.stateFile)
+	if err != nil || st == nil {
+		return false // битый или пустой файл — запускаемся заново
+	}
+	if !urlPattern.MatchString(st.URL) || st.PID <= 0 || !m.processAlive(st.PID) {
+		_ = deleteState(m.stateFile)
+		return false
+	}
+	m.mu.Lock()
+	m.url = st.URL
+	m.status = StatusOnline
+	m.lastErr = nil
+	m.reattached = true
+	m.curPID = st.PID
+	cbs := append([]func(string){}, m.cbs...)
+	m.mu.Unlock()
+
+	for _, cb := range cbs {
+		cb(st.URL)
+	}
+	go m.watchOrphan(sctx, st.PID)
+	return true
+}
+
+// watchOrphan monitors a reattached orphan process. If it dies, the state
+// file is dropped and a fresh tunnel is launched under supervision (the
+// new process's supervise goroutine then owns supDone). When the daemon
+// stops (ctx cancelled), the watcher closes supDone so Stop can return.
+func (m *manager) watchOrphan(sctx context.Context, pid int) {
+	ticker := time.NewTicker(m.reattachInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sctx.Done():
+			close(m.supDone)
+			return
+		case <-ticker.C:
+			if m.processAlive(pid) {
+				continue
+			}
+			// «Осиротевший» процесс умер: чистим состояние и запускаем свежий
+			// туннель — тот же контракт, что и при рестарте демона.
+			_ = deleteState(m.stateFile)
+			m.mu.Lock()
+			m.reattached = false
+			m.curPID = 0
+			if !m.stopReq {
+				m.url = ""
+				m.status = StatusStarting
+			}
+			stop := m.stopReq
+			m.mu.Unlock()
+			if stop {
+				close(m.supDone)
+				return
+			}
+			if err := m.launchSupervise(sctx); err != nil {
+				close(m.supDone) // супервизор не запущен — закрываем сами
+			}
+			return
+		}
+	}
+}
+
+// isCloudflaredName reports whether name is the cloudflared executable
+// (case-insensitive, with or without .exe).
+func isCloudflaredName(name string) bool {
+	n := strings.ToLower(filepath.Base(name))
+	return n == "cloudflared" || n == "cloudflared.exe"
 }
 
 // Stop cancels supervision, which kills the current process and waits for
@@ -290,9 +451,22 @@ func (mg *Manager) Stop() error {
 		return nil
 	}
 	m.stopReq = true
+	reattached := m.reattached
+	pid := m.curPID
+	stateFile := m.stateFile
 	cancel := m.cancel
 	done := m.supDone
 	m.mu.Unlock()
+
+	// Унаследованный «осиротевший» cloudflared убиваем только если он всё
+	// ещё cloudflared: pid мог быть переиспользован другим процессом.
+	// Свой процесс убивает супервизор — здесь его не трогаем.
+	if reattached && pid > 0 && isCloudflaredName(m.processName(pid)) {
+		_ = m.processKill(pid)
+	}
+	if stateFile != "" {
+		_ = deleteState(stateFile)
+	}
 
 	if cancel != nil {
 		cancel()
@@ -377,6 +551,7 @@ func (m *manager) supervise(ctx context.Context, first Process, firstID int64) {
 		if !stopped {
 			m.url = ""
 			m.status = StatusStarting
+			m.curPID = 0
 		}
 		m.mu.Unlock()
 		if stopped {
@@ -416,6 +591,13 @@ func (m *manager) supervise(ctx context.Context, first Process, firstID int64) {
 			m.mu.Unlock()
 			return
 		}
+		m.mu.Lock()
+		m.curPID = newProc.PID()
+		if m.pendingURL != "" && m.stateFile != "" {
+			_ = saveState(m.stateFile, TunnelState{PID: m.curPID, URL: m.pendingURL, StartedAt: time.Now().UTC()})
+			m.pendingURL = ""
+		}
+		m.mu.Unlock()
 		proc = newProc
 	}
 }
@@ -437,6 +619,16 @@ func (m *manager) handleLine(line string, id int64) {
 	m.status = StatusOnline
 	m.lastErr = nil
 	cbs := append([]func(string){}, m.cbs...)
+	// Сохраняем состояние для переподдержания после рестарта. Если URL
+	// пришёл синхронно внутри Launch, curPID ещё не известен — откладываем.
+	if m.stateFile != "" {
+		if m.curPID > 0 {
+			m.pendingURL = ""
+			_ = saveState(m.stateFile, TunnelState{PID: m.curPID, URL: match, StartedAt: time.Now().UTC()})
+		} else {
+			m.pendingURL = match
+		}
+	}
 	m.mu.Unlock()
 
 	if changed {
