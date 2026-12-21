@@ -600,3 +600,29 @@ func TestBroadcastTunnelURL(t *testing.T) {
 		}
 	}
 }
+
+// TestAuth_ReceivesCurrentTunnelURL: клиент, аутентифицировавшийся ПОСЛЕ
+// рассылки tunnel.url, получает текущий адрес сразу после auth.ok
+// (фаза 3, задача 5) — иначе поздно подключившийся телефон никогда не
+// узнал бы актуальный URL туннеля.
+func TestAuth_ReceivesCurrentTunnelURL(t *testing.T) {
+	env := newTestEnv(t)
+	env.hub.BroadcastTunnelURL("https://early-xyz.trycloudflare.com")
+
+	code, _, err := env.pair.NewCode(store.RoleDevice, "late-phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "late-phone")
+	authDevice(t, c, token)
+
+	m := readMsg(t, c)
+	if m["type"] != "tunnel.url" {
+		t.Fatalf("want tunnel.url after auth.ok, got %v", m)
+	}
+	assertKeys(t, m, "type", "url")
+	if strField(t, m, "url") != "https://early-xyz.trycloudflare.com" {
+		t.Fatalf("url = %v", m["url"])
+	}
+}

@@ -60,6 +60,13 @@ type Hub struct {
 	// by BroadcastURL. Unauthenticated connections are not registered.
 	mu      sync.Mutex
 	clients map[*client]struct{}
+
+	// tunnelURL — текущий публичный URL туннеля демона (фаза 3, задача 5).
+	// Запоминается в BroadcastTunnelURL и досылается каждому клиенту
+	// сразу после auth.ok, чтобы поздно подключившиеся (телефон,
+	// переподключившийся после перезапуска туннеля) узнали актуальный
+	// адрес без ожидания следующей смены.
+	tunnelURL string
 }
 
 // New returns a Hub wired to the given dependencies.
@@ -273,8 +280,15 @@ func (c *client) handleAuth(m envelope) {
 	h := c.hub
 	h.mu.Lock()
 	h.clients[c] = struct{}{}
+	tunnelURL := h.tunnelURL
 	h.mu.Unlock()
 	c.sendJSON(authOKMsg{Type: msgAuthOK, DeviceID: dev.ID, Role: dev.Role})
+	// Фаза 3, задача 5: если публичный URL туннеля уже известен, досылаем
+	// его сразу после auth.ok — поздно подключившийся клиент узнаёт
+	// актуальный адрес без ожидания следующей смены.
+	if tunnelURL != "" {
+		c.sendJSON(tunnelURLMsg{Type: msgTunnelURL, URL: tunnelURL})
+	}
 }
 
 // handleAgentsList answers agents.list with the registry contents and
@@ -500,9 +514,12 @@ func (h *Hub) BroadcastURL(url string) {
 // BroadcastTunnelURL sends tunnel.url — the daemon's public tunnel URL —
 // to every authenticated connection (phase-3 task 4). Called when the
 // cloudflared URL changes, paired with the LAN UDP beacon so both remote
-// and local clients learn the current address.
+// and local clients learn the current address. The URL is also stored as
+// the hub's current tunnel URL and pushed to clients that authenticate
+// later (phase-3 task 5).
 func (h *Hub) BroadcastTunnelURL(url string) {
 	h.mu.Lock()
+	h.tunnelURL = url
 	clients := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
 		clients = append(clients, c)

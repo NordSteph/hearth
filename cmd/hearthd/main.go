@@ -38,6 +38,7 @@ import (
 	"github.com/NordSteph/hearth/internal/adapter/hermes"
 	"github.com/NordSteph/hearth/internal/adapter/mock"
 	"github.com/NordSteph/hearth/internal/adapter/openclaw"
+	"github.com/NordSteph/hearth/internal/beacon"
 	"github.com/NordSteph/hearth/internal/config"
 	"github.com/NordSteph/hearth/internal/discovery"
 	"github.com/NordSteph/hearth/internal/hub"
@@ -109,10 +110,26 @@ func run() error {
 		return err
 	}
 
-	// Phase 3: cloudflared quick tunnel (tunnel.enabled, default off).
-	// A tunnel failure never crashes the daemon; the state is visible via
-	// GET /api/server/state (field "tunnel"). stopTunnel runs on shutdown.
-	tunnelStatus, stopTunnel := startTunnel(cfg, log.Printf)
+	// Фаза 3, задача 5: cloudflared quick-туннель (tunnel.enabled, по
+	// умолчанию выключен) + LAN-маяк «HEARTH1 <url>» (internal/beacon),
+	// анонсирующий публичный URL в локальной сети, и WS-уведомление
+	// tunnel.url для подключённых клиентов. Ошибка туннеля не роняет
+	// демон; состояние видно через GET /api/server/state (поле
+	// "tunnel"). stopTunnel и маяк гасятся при остановке.
+	var bcn *beacon.Beacon
+	if cfg.Tunnel.Enabled {
+		bcn = newBeacon(cfg)
+		bcnCtx, bcnCancel := context.WithCancel(context.Background())
+		go bcn.Start(bcnCtx)
+		defer bcnCancel()
+		defer bcn.Close()
+	}
+	tunnelStatus, stopTunnel := startTunnelWithHook(cfg, log.Printf, func(url string) {
+		if bcn != nil {
+			bcn.Announce(url)
+		}
+		h.BroadcastTunnelURL(url)
+	})
 	srv.SetTunnelStatus(tunnelStatus)
 	defer stopTunnel()
 

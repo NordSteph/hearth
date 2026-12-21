@@ -77,6 +77,14 @@ func (s *tunnelState) stop() {
 // opts прокидываются в tunnel.Manager (тесты подменяют Launcher и
 // backoff-параметры); в проде не передаются.
 func startTunnel(cfg *config.Config, logf func(format string, args ...any), opts ...tunnel.Option) (func() web.TunnelStatus, func()) {
+	return startTunnelWithHook(cfg, logf, nil, opts...)
+}
+
+// startTunnelWithHook — то же, что startTunnel, но дополнительно вызывает
+// onURL при каждой смене публичного URL туннеля (первый URL и любая
+// последующая смена). onURL может быть nil. Фаза 3 (задача 5): сюда
+// подвешены LAN-маяк и WS-уведомление tunnel.url.
+func startTunnelWithHook(cfg *config.Config, logf func(format string, args ...any), onURL func(string), opts ...tunnel.Option) (func() web.TunnelStatus, func()) {
 	st := &tunnelState{}
 	if !cfg.Tunnel.Enabled {
 		// Дефолт фазы 3: демон работает ровно как до туннеля.
@@ -122,6 +130,9 @@ func startTunnel(cfg *config.Config, logf func(format string, args ...any), opts
 		mgr := tunnel.New(cfg.Tunnel.LocalPort, mgrOpts...)
 		mgr.OnURLChange(func(url string) {
 			logf("hearthd: tunnel public URL: %s", url)
+			if onURL != nil {
+				onURL(url)
+			}
 		})
 		if err := mgr.Start(ctx); err != nil {
 			if ctx.Err() != nil {
