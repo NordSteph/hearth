@@ -177,6 +177,31 @@ func TestServerPage(t *testing.T) {
 	}
 }
 
+// TestServerPage_PWALinkAndTunnel — фаза 4, задача 5: серверная страница
+// содержит ссылку на PWA-интерфейс и адрес туннеля (когда провайдер
+// зарегистрирован и туннель вышел в online). Терминология — «сопряжение».
+func TestServerPage_PWALinkAndTunnel(t *testing.T) {
+	env := newTestEnv(t)
+	env.web.SetTunnelStatus(func() TunnelStatus {
+		return TunnelStatus{Status: "online", URL: "https://abc-xyz.trycloudflare.com"}
+	})
+	resp, body := get(t, env, "/")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200", resp.StatusCode)
+	}
+	for _, want := range []string{`href="/app/"`, "https://abc-xyz.trycloudflare.com"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("page does not contain %q", want)
+		}
+	}
+	if strings.Contains(body, "парования") {
+		t.Errorf("page uses the term \"парования\"; want \"сопряжения\"")
+	}
+	if !strings.Contains(body, "сопряжения") {
+		t.Errorf("page does not contain \"сопряжения\"")
+	}
+}
+
 func TestQR(t *testing.T) {
 	env := newTestEnv(t)
 	// Without an active code the endpoint must refuse (holder is empty).

@@ -25,6 +25,14 @@
 <body>
 <h1>Hearth — сервер</h1>
 
+<p class="row">
+  <a href="/app/" style="color:#2d5bff;font-weight:600">Открыть PWA-интерфейс</a>
+  <span class="muted">— чат и история с телефона или ноутбука из любой точки мира</span>
+</p>
+<p class="row">
+  {{if .TunnelURL}}Адрес туннеля: <span class="code" style="font-size:1rem;letter-spacing:0">{{.TunnelURL}}</span>{{else}}<span class="muted">Туннель не запущен</span>{{end}}
+</p>
+
 <div class="row">
   <input type="password" id="token" placeholder="Токен устройства (вводится один раз)">
   <button class="secondary" onclick="saveToken()">Сохранить токен</button>
@@ -59,11 +67,11 @@
   </tbody>
 </table>
 
-<h2>Код парования</h2>
+<h2>Код сопряжения</h2>
 {{if .Code}}
   <p class="row">Активный код: <span class="code">{{.Code}}</span></p>
   <p class="row muted">действует до {{.ExpiresAt}}</p>
-  <p class="row"><img src="{{.QRURL}}" alt="QR-код парования" width="256" height="256"></p>
+  <p class="row"><img src="{{.QRURL}}" alt="QR-код сопряжения" width="256" height="256"></p>
 {{else}}
   <p class="row muted" id="no-code">Нет активного кода — нажмите «новый код».</p>
 {{end}}

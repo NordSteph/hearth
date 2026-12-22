@@ -141,6 +141,7 @@ type pageData struct {
 	Code      string
 	QRURL     string
 	ExpiresAt string
+	TunnelURL string // публичный адрес туннеля (пуст, если туннель не запущен)
 }
 
 func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
@@ -153,6 +154,7 @@ func (s *Server) handlePage(w http.ResponseWriter, r *http.Request) {
 		d.ExpiresAt = exp.Format(time.RFC3339)
 		d.QRURL = "/qr.png?code=" + url.QueryEscape(code)
 	}
+	d.TunnelURL = s.currentTunnelStatus().URL
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	if err := pageTmpl.Execute(w, d); err != nil {
 		s.logf("page render: %v", err)
