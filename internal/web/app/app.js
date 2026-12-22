@@ -122,6 +122,95 @@ export function normalizeServerInput(text) {
   }
 }
 
+// --- модель представления и редьюсер (задача 4) ------------------------------
+
+// Представление клиента: агенты, сессии, стенограмма, активный поток чата.
+export function initialView() {
+  return { agents: [], sessions: [], messages: [], stream: null, sessionId: null };
+}
+
+// beginChat открывает новый запрос: добавляет сообщение пользователя
+// и включает поток с идентификатором reqId.
+export function beginChat(view, reqId, text) {
+  return {
+    ...view,
+    messages: view.messages.concat([{ role: 'user', text: String(text ?? '') }]),
+    stream: { reqId },
+  };
+}
+
+// applyServerMessage — чистая функция: применяет одно серверное
+// сообщение к представлению. Дельты со старым req_id игнорируются;
+// history.messages приходит от сервера «сначала новые» и разворачивается
+// хронологически. Неизвестные типы возвращают представление без изменений.
+export function applyServerMessage(view, msg) {
+  switch (msg && msg.type) {
+    case 'agents.list':
+      return { ...view, agents: msg.agents || [] };
+
+    case 'sessions.list':
+    case 'history.sessions':
+      return { ...view, sessions: msg.sessions || [] };
+
+    case 'history.messages': {
+      const chrono = (msg.messages || [])
+        .slice()
+        .reverse()
+        .map((m) => ({ role: m.role, text: m.text }));
+      return {
+        ...view,
+        messages: chrono,
+        stream: null,
+        sessionId: msg.session_id || view.sessionId,
+      };
+    }
+
+    case 'chat.delta': {
+      if (view.stream && msg.req_id !== view.stream.reqId) return view;
+      const messages = view.messages.slice();
+      const last = messages[messages.length - 1];
+      if (view.stream && last && last.role === 'assistant' && !last.done) {
+        messages[messages.length - 1] = { ...last, text: last.text + String(msg.text ?? '') };
+      } else {
+        messages.push({ role: 'assistant', text: String(msg.text ?? ''), done: false });
+      }
+      return {
+        ...view,
+        messages,
+        stream: { reqId: msg.req_id },
+        sessionId: msg.session_id || view.sessionId,
+      };
+    }
+
+    case 'chat.done': {
+      if (view.stream && msg.req_id !== view.stream.reqId) return view;
+      const messages = view.messages.slice();
+      const last = messages[messages.length - 1];
+      if (last && last.role === 'assistant' && !last.done) {
+        messages[messages.length - 1] = { ...last, done: true };
+      }
+      return {
+        ...view,
+        messages,
+        stream: null,
+        sessionId: msg.session_id || view.sessionId,
+      };
+    }
+
+    case 'chat.err': {
+      if (view.stream && msg.req_id !== view.stream.reqId) return view;
+      return {
+        ...view,
+        messages: view.messages.concat([{ role: 'error', text: String(msg.error || 'ошибка запроса') }]),
+        stream: null,
+      };
+    }
+
+    default:
+      return view;
+  }
+}
+
 // --- связка браузера ---------------------------------------------------------
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -138,6 +227,8 @@ function startApp() {
     rec: null, // сохранённая запись {server, token, device_id, device_name}
     reconnectTimer: 0,
     reqSeq: 0,
+    view: initialView(),
+    sessionsRequested: false,
   };
 
   // --- экраны и статус ---
@@ -249,12 +340,56 @@ function startApp() {
           state.rec = { ...state.rec, server: url };
           store.save(state.rec);
         }
-        setStatus('адрес обновлён, переподключение…');
+        setStatus('туннель: ' + url + ' — переподключение…');
         connect(state.rec || { server: url, token: '' });
         break;
       }
+      case 'agents.list': {
+        state.view = applyServerMessage(state.view, msg);
+        renderAgents();
+        if (!state.sessionsRequested) {
+          state.sessionsRequested = true;
+          requestSessions($('agent-select').value);
+        }
+        break;
+      }
+
+      case 'sessions.list':
+      case 'history.sessions':
+        state.view = applyServerMessage(state.view, msg);
+        renderSessions();
+        break;
+
+      case 'history.messages':
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        break;
+
+      case 'chat.delta':
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        break;
+
+      case 'chat.done':
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        requestSessions($('agent-select').value); // список сессий мог пополниться
+        break;
+
+      case 'chat.err': {
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        const lastMsg = state.view.messages[state.view.messages.length - 1];
+        if (lastMsg && lastMsg.role === 'error') {
+          const errEl = $('chat-err');
+          errEl.textContent = lastMsg.text;
+          errEl.hidden = false;
+        }
+        break;
+      }
+
       default:
-        // agents.list, chat.*, sessions.*, history.* — задача 4.
+        // device.revoke.* и прочие — в PWA не отображаются.
         break;
     }
   }
@@ -263,6 +398,79 @@ function startApp() {
     if (!state.ws || state.ws.readyState !== 1) return;
     state.reqSeq += 1;
     state.ws.send(JSON.stringify({ type: 'agents.list', req_id: 'r' + state.reqSeq }));
+  }
+
+  // --- чат и сессии (задача 4) -----------------------------------------------
+
+  function nextReqId() {
+    state.reqSeq += 1;
+    return 'r' + state.reqSeq;
+  }
+
+  function send(msg) {
+    if (!state.ws || state.ws.readyState !== 1) return false;
+    state.ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  function requestSessions(agent) {
+    send({ type: 'sessions.list', req_id: nextReqId(), agent: agent || '' });
+  }
+
+  function renderAgents() {
+    const sel = $('agent-select');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    for (const a of state.view.agents) {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      opt.textContent = a.name + (a.status && a.status !== 'online' ? ' (' + a.status + ')' : '');
+      sel.appendChild(opt);
+    }
+    if (prev && state.view.agents.some((a) => a.id === prev)) sel.value = prev;
+  }
+
+  function renderMessages() {
+    const box = $('messages');
+    box.innerHTML = '';
+    for (const m of state.view.messages) {
+      const div = document.createElement('div');
+      div.className = m.role === 'user' ? 'msg user'
+        : m.role === 'error' ? 'msg assistant err'
+        : 'msg assistant';
+      const role = document.createElement('span');
+      role.className = 'role';
+      role.textContent = m.role === 'user' ? 'Вы' : m.role === 'error' ? 'Ошибка' : 'Ассистент';
+      div.appendChild(role);
+      div.appendChild(document.createTextNode(m.text));
+      box.appendChild(div);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderSessions() {
+    const list = $('session-list');
+    list.innerHTML = '';
+    $('sessions-empty').hidden = state.view.sessions.length > 0;
+    for (const s of state.view.sessions) {
+      const li = document.createElement('li');
+      const title = document.createElement('div');
+      title.textContent = s.title || s.id;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = s.updated_at || s.created_at || '';
+      li.appendChild(title);
+      li.appendChild(meta);
+      li.addEventListener('click', () => openSession(s.id));
+      list.appendChild(li);
+    }
+  }
+
+  function openSession(sessionId) {
+    state.view = { ...state.view, sessionId, messages: [], stream: null };
+    renderMessages();
+    send({ type: 'history.messages', req_id: nextReqId(), session_id: sessionId });
+    showScreen('chat');
   }
 
   // --- форма сопряжения ---
@@ -313,6 +521,40 @@ function startApp() {
 
   $('tab-chat').addEventListener('click', () => showScreen('chat'));
   $('tab-sessions').addEventListener('click', () => showScreen('sessions'));
+
+  // --- отправка сообщения и новый чат (задача 4) -----------------------------
+
+  $('chat-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const text = $('chat-input').value.trim();
+    if (!text) return;
+    const agent = $('agent-select').value;
+    if (!agent) {
+      const errEl = $('chat-err');
+      errEl.textContent = 'Нет ни одного агента — дождитесь подключения агента.';
+      errEl.hidden = false;
+      return;
+    }
+    $('chat-err').hidden = true;
+    state.reqSeq += 1;
+    const reqId = 'c' + state.reqSeq;
+    state.view = beginChat(state.view, reqId, text);
+    $('chat-input').value = '';
+    renderMessages();
+    send({ type: 'chat.send', req_id: reqId, agent, session_id: state.view.sessionId || '', text });
+  });
+
+  $('btn-new-chat').addEventListener('click', () => {
+    state.view = { ...initialView(), agents: state.view.agents, sessions: state.view.sessions };
+    $('chat-err').hidden = true;
+    renderMessages();
+    showScreen('chat');
+  });
+
+  // Периодическое обновление статусов агентов, пока соединение установлено.
+  setInterval(() => {
+    if (state.ws && state.ws.readyState === 1) requestAgents();
+  }, 10000);
 
   // --- QR-сканер (BarcodeDetector, если доступен) ---
 

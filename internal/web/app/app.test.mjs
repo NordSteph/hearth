@@ -10,6 +10,9 @@ import {
   STORAGE_KEY,
   authErrAction,
   wsURLFor,
+  initialView,
+  beginChat,
+  applyServerMessage,
 } from './app.js';
 
 // --- разбор hearth://host#code ----------------------------------------------
@@ -148,4 +151,114 @@ test('authErrAction: иная ошибка — без сброса', () => {
 test('wsURLFor: http→ws, https→wss, путь /ws', () => {
   assert.equal(wsURLFor('http://127.0.0.1:8787'), 'ws://127.0.0.1:8787/ws');
   assert.equal(wsURLFor('https://abc.trycloudflare.com'), 'wss://abc.trycloudflare.com/ws');
+});
+
+// --- задача 4: модель представления и редьюсер серверных сообщений -----------
+
+test('редьюсер: agents.list обновляет список агентов', () => {
+  const v = applyServerMessage(initialView(), {
+    type: 'agents.list', req_id: 'r1',
+    agents: [{ id: 'a1', name: 'Hermes', status: 'online' }],
+  });
+  assert.equal(v.agents.length, 1);
+  assert.equal(v.agents[0].name, 'Hermes');
+});
+
+test('редьюсер: beginChat добавляет сообщение пользователя и открывает поток', () => {
+  const v = beginChat(initialView(), 'c1', 'привет');
+  assert.equal(v.messages.length, 1);
+  assert.deepEqual(v.messages[0], { role: 'user', text: 'привет' });
+  assert.equal(v.stream.reqId, 'c1');
+});
+
+test('редьюсер: chat.delta создаёт сообщение ассистента и извлекает session_id', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'З' });
+  assert.equal(v.messages.length, 2);
+  assert.deepEqual(v.messages[1], { role: 'assistant', text: 'З', done: false });
+  assert.equal(v.sessionId, 's-9');
+});
+
+test('редьюсер: дельты дописываются по порядку', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'З' });
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'дра' });
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'вствуйте' });
+  assert.equal(v.messages.length, 2);
+  assert.equal(v.messages[1].text, 'Здравствуйте');
+});
+
+test('редьюсер: дельта со старым req_id игнорируется', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'А' });
+  const before = v;
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c0', session_id: 's-9', text: 'Б' });
+  assert.deepEqual(v, before);
+  assert.equal(v.messages[1].text, 'А');
+});
+
+test('редьюсер: chat.done завершает сообщение и очищает поток', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'ок' });
+  v = applyServerMessage(v, { type: 'chat.done', req_id: 'c1', session_id: 's-9' });
+  assert.equal(v.messages[1].done, true);
+  assert.equal(v.stream, null);
+  assert.equal(v.sessionId, 's-9');
+});
+
+test('редьюсер: chat.done без дельт не ломает представление', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.done', req_id: 'c1', session_id: 's-9' });
+  assert.equal(v.messages.length, 1);
+  assert.equal(v.stream, null);
+});
+
+test('редьюсер: chat.err записывает ошибку и очищает поток', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.err', req_id: 'c1', error: 'агент недоступен' });
+  assert.equal(v.messages.length, 2);
+  assert.deepEqual(v.messages[1], { role: 'error', text: 'агент недоступен' });
+  assert.equal(v.stream, null);
+});
+
+test('редьюсер: history.messages разворачивается хронологически', () => {
+  const v = applyServerMessage(initialView(), {
+    type: 'history.messages', req_id: 'r2', session_id: 's-1',
+    messages: [
+      { role: 'assistant', text: 'второе', created_at: '2026-12-22T10:00:02Z' },
+      { role: 'user', text: 'первое', created_at: '2026-12-22T10:00:01Z' },
+    ],
+  });
+  assert.equal(v.messages.length, 2);
+  assert.equal(v.messages[0].text, 'первое');
+  assert.equal(v.messages[1].text, 'второе');
+  assert.equal(v.sessionId, 's-1');
+});
+
+test('редьюсер: history.messages сбрасывает поток', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', text: 'А' });
+  v = applyServerMessage(v, { type: 'history.messages', req_id: 'r2', session_id: 's-1', messages: [] });
+  assert.equal(v.stream, null);
+  assert.equal(v.messages.length, 0);
+});
+
+test('редьюсер: sessions.list и history.sessions обновляют список сессий', () => {
+  let v = applyServerMessage(initialView(), {
+    type: 'sessions.list', req_id: 'r3',
+    sessions: [{ id: 's-1', title: 'Разговор', updated_at: '2026-12-22T10:00:00Z' }],
+  });
+  assert.equal(v.sessions.length, 1);
+  v = applyServerMessage(v, {
+    type: 'history.sessions', req_id: 'r4', agent: 'a1',
+    sessions: [{ id: 's-2', title: 'Второй', created_at: '2026-12-22T10:05:00Z' }],
+  });
+  assert.equal(v.sessions.length, 1);
+  assert.equal(v.sessions[0].id, 's-2');
+});
+
+test('редьюсер: неизвестный тип сообщения — представление не меняется', () => {
+  const v0 = initialView();
+  const v = applyServerMessage(v0, { type: 'device.revoke.ok', req_id: 'x' });
+  assert.equal(v, v0);
 });
