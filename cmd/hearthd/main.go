@@ -38,6 +38,7 @@ import (
 	"github.com/NordSteph/hearth/internal/adapter/hermes"
 	"github.com/NordSteph/hearth/internal/adapter/mock"
 	"github.com/NordSteph/hearth/internal/adapter/openclaw"
+	"github.com/NordSteph/hearth/internal/autostart"
 	"github.com/NordSteph/hearth/internal/beacon"
 	"github.com/NordSteph/hearth/internal/config"
 	"github.com/NordSteph/hearth/internal/discovery"
@@ -69,11 +70,20 @@ func main() {
 func run() error {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	dataDir := flag.String("data-dir", "", "data directory (default %APPDATA%\\Hearth)")
+	doInstall := flag.Bool("install", false, "register autostart in the user session and exit")
+	doUninstall := flag.Bool("uninstall", false, "remove autostart from the user session and exit")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("hearth", version)
 		return nil
+	}
+
+	// --install/--uninstall register or remove the daemon for autostart in
+	// the user session (HKCU Run key, no admin rights) and exit without
+	// starting the daemon.
+	if *doInstall || *doUninstall {
+		return applyAutostart(*doInstall, *doUninstall)
 	}
 
 	if *dataDir != "" {
@@ -162,6 +172,32 @@ func run() error {
 		// store.Close() runs via defer; exit 0 (controller ruling, Task 7).
 		return nil
 	}
+}
+
+// applyAutostart handles --install/--uninstall: it registers or removes the
+// hearthd executable for autostart in the user session (HKCU Run key, no
+// admin rights) and returns without starting the daemon.
+func applyAutostart(doInstall, doUninstall bool) error {
+	if doInstall && doUninstall {
+		return errors.New("--install and --uninstall are mutually exclusive")
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable path: %w", err)
+	}
+	mgr := autostart.NewManager(autostart.NewRegBackend())
+	if doInstall {
+		if err := mgr.Install(exePath); err != nil {
+			return fmt.Errorf("autostart install: %w", err)
+		}
+		fmt.Printf("autostart registered: %s\n", exePath)
+		return nil
+	}
+	if err := mgr.Uninstall(); err != nil {
+		return fmt.Errorf("autostart uninstall: %w", err)
+	}
+	fmt.Println("autostart removed")
+	return nil
 }
 
 // buildAdapters constructs every adapter from the structured config and
