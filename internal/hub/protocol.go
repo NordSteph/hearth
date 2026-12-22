@@ -17,6 +17,8 @@ import "time"
 //	sessions.list{req_id,agent}
 //	devices.list{req_id}          (owner only)
 //	device.revoke{req_id,device_id} (owner enforced by pairing.Revoke)
+//	history.sessions{req_id,agent}                  (rev v1.1, phase 4: store history)
+//	history.messages{req_id,session_id,limit?}      (rev v1.1, phase 4: store transcript)
 //
 // Server -> Client:
 //
@@ -34,18 +36,23 @@ import "time"
 //	device.revoke.err{error}
 //	server.url{url}
 //	tunnel.url{url}             (phase-3 task 4: public tunnel URL)
+//	history.sessions{req_id,agent,sessions:[{id,title,created_at}]}   (rev v1.1)
+//	history.messages{req_id,session_id,messages:[{role,text,created_at}]} (rev v1.1)
+//	history.err{req_id,error}                        (rev v1.1: store read failure)
 
 // Message type strings (both directions; inbound and outbound types with
 // the same name, e.g. agents.list, share the constant).
 const (
 	// Inbound.
-	msgPair         = "pair"
-	msgAuth         = "auth"
-	msgAgentsList   = "agents.list"
-	msgChatSend     = "chat.send"
-	msgSessionsList = "sessions.list"
-	msgDevicesList  = "devices.list"
-	msgDeviceRevoke = "device.revoke"
+	msgPair            = "pair"
+	msgAuth            = "auth"
+	msgAgentsList      = "agents.list"
+	msgChatSend        = "chat.send"
+	msgSessionsList    = "sessions.list"
+	msgDevicesList     = "devices.list"
+	msgDeviceRevoke    = "device.revoke"
+	msgHistorySessions = "history.sessions"
+	msgHistoryMessages = "history.messages"
 
 	// Outbound.
 	msgPairOK          = "pair.ok"
@@ -59,6 +66,7 @@ const (
 	msgDeviceRevokeErr = "device.revoke.err"
 	msgServerURL       = "server.url"
 	msgTunnelURL       = "tunnel.url"
+	msgHistoryErr      = "history.err"
 )
 
 // envelope is the union of all inbound message fields; the "type" field
@@ -73,6 +81,8 @@ type envelope struct {
 	Text       string `json:"text"`
 	SessionID  string `json:"session_id"`
 	DeviceID   string `json:"device_id"`
+	// Limit is history.messages only: <= 0 means all messages.
+	Limit int `json:"limit"`
 }
 
 // pairOKMsg is sent after a successful pair: the plaintext token is
@@ -199,4 +209,45 @@ type serverURLMsg struct {
 type tunnelURLMsg struct {
 	Type string `json:"type"`
 	URL  string `json:"url"`
+}
+
+// historySessionDTO is one entry of history.sessions (hub store history,
+// not the agent-side session view returned by sessions.list).
+type historySessionDTO struct {
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	CreatedAt string `json:"created_at"` // RFC3339
+}
+
+// historySessionsOutMsg answers history.sessions. An unknown agent yields
+// an empty list, not an error: the store simply has no sessions.
+type historySessionsOutMsg struct {
+	Type     string              `json:"type"`
+	ReqID    string              `json:"req_id"`
+	Agent    string              `json:"agent"`
+	Sessions []historySessionDTO `json:"sessions"`
+}
+
+// historyMessageDTO is one entry of a session transcript.
+type historyMessageDTO struct {
+	Role      string `json:"role"`
+	Text      string `json:"text"`
+	CreatedAt string `json:"created_at"` // RFC3339
+}
+
+// historyMessagesOutMsg answers history.messages. An unknown session
+// yields an empty list, not an error.
+type historyMessagesOutMsg struct {
+	Type      string              `json:"type"`
+	ReqID     string              `json:"req_id"`
+	SessionID string              `json:"session_id"`
+	Messages  []historyMessageDTO `json:"messages"`
+}
+
+// historyErrMsg reports a history read failure (store error). Reserved
+// for store failures; unknown agent/session are empty lists instead.
+type historyErrMsg struct {
+	Type  string `json:"type"`
+	ReqID string `json:"req_id"`
+	Error string `json:"error"`
 }

@@ -246,6 +246,10 @@ func (c *client) handle(ctx context.Context, data []byte) {
 		c.handleDevicesList(m, dev)
 	case msgDeviceRevoke:
 		c.handleDeviceRevoke(m, dev)
+	case msgHistorySessions:
+		c.handleHistorySessions(ctx, m)
+	case msgHistoryMessages:
+		c.handleHistoryMessages(ctx, m)
 	default:
 		// Unknown message types are ignored; the protocol is frozen.
 	}
@@ -469,11 +473,11 @@ func (c *client) handleDevicesList(m envelope, dev pairing.Device) {
 	out := make([]deviceDTO, 0, len(devs))
 	for _, d := range devs {
 		out = append(out, deviceDTO{
-			ID:      d.ID,
-			Name:    d.Name,
-			Role:    d.Role,
+			ID:        d.ID,
+			Name:      d.Name,
+			Role:      d.Role,
 			CreatedAt: nil, // store.Device does not track creation time yet
-			Revoked: d.RevokedAt != nil,
+			Revoked:   d.RevokedAt != nil,
 		})
 	}
 	c.sendJSON(devicesListOutMsg{Type: msgDevicesList, ReqID: m.ReqID, Devices: out})
@@ -536,6 +540,56 @@ func (h *Hub) BroadcastTunnelURL(url string) {
 		case <-c.done:
 		}
 	}
+}
+
+// handleHistorySessions answers history.sessions with the agent's store
+// sessions (hub history, not the agent-side view). Unknown agent -> empty
+// list, not an error. Store failure -> history.err.
+func (c *client) handleHistorySessions(ctx context.Context, m envelope) {
+	sessions, err := c.hub.cfg.Store.ListSessions(m.Agent)
+	if err != nil {
+		c.sendJSON(historyErrMsg{Type: msgHistoryErr, ReqID: m.ReqID, Error: err.Error()})
+		return
+	}
+	out := historySessionsOutMsg{
+		Type:  msgHistorySessions,
+		ReqID: m.ReqID,
+		Agent: m.Agent,
+	}
+	out.Sessions = make([]historySessionDTO, 0, len(sessions))
+	for _, s := range sessions {
+		out.Sessions = append(out.Sessions, historySessionDTO{
+			ID:        s.ID,
+			Title:     s.Title,
+			CreatedAt: s.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	c.sendJSON(out)
+}
+
+// handleHistoryMessages answers history.messages with the store transcript.
+// limit <= 0 means all messages; limit > 0 the most recent ones, oldest
+// first. Unknown session -> empty list. Store failure -> history.err.
+func (c *client) handleHistoryMessages(ctx context.Context, m envelope) {
+	msgs, err := c.hub.cfg.Store.ListMessages(m.SessionID, m.Limit)
+	if err != nil {
+		c.sendJSON(historyErrMsg{Type: msgHistoryErr, ReqID: m.ReqID, Error: err.Error()})
+		return
+	}
+	out := historyMessagesOutMsg{
+		Type:      msgHistoryMessages,
+		ReqID:     m.ReqID,
+		SessionID: m.SessionID,
+	}
+	out.Messages = make([]historyMessageDTO, 0, len(msgs))
+	for _, msg := range msgs {
+		out.Messages = append(out.Messages, historyMessageDTO{
+			Role:      msg.Role,
+			Text:      msg.Text,
+			CreatedAt: msg.CreatedAt.UTC().Format(time.RFC3339),
+		})
+	}
+	c.sendJSON(out)
 }
 
 // newSessionID returns a random 32-char hex session id.

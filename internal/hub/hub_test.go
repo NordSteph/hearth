@@ -626,3 +626,116 @@ func TestAuth_ReceivesCurrentTunnelURL(t *testing.T) {
 		t.Fatalf("url = %v", m["url"])
 	}
 }
+
+func TestHistory_SessionsAndMessages(t *testing.T) {
+	env := newTestEnv(t)
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+
+	// Первый чат: хаб создаёт store-сессию.
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "h0", "agent": "mock", "text": "первый вопрос"})
+	sid0, _ := runChat(t, c, "h0")
+
+	// Продолжение той же сессии.
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "h1", "agent": "mock", "session_id": sid0, "text": "второй вопрос"})
+	runChat(t, c, "h1")
+
+	// history.sessions — список store-сессий агента.
+	sendMsg(t, c, map[string]any{"type": "history.sessions", "req_id": "h2", "agent": "mock"})
+	m := readMsg(t, c)
+	if m["type"] != "history.sessions" {
+		t.Fatalf("want history.sessions, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id", "agent", "sessions")
+	sessions, _ := m["sessions"].([]any)
+	if len(sessions) != 1 {
+		t.Fatalf("sessions = %v", m["sessions"])
+	}
+	s0, _ := sessions[0].(map[string]any)
+	assertKeys(t, s0, "id", "title", "created_at")
+	if strField(t, s0, "id") != sid0 {
+		t.Fatalf("session id = %v, want %v", s0["id"], sid0)
+	}
+	if strField(t, s0, "title") != "первый вопрос" {
+		t.Fatalf("title = %v", s0["title"])
+	}
+
+	// history.messages с limit: самое последнее сообщение.
+	sendMsg(t, c, map[string]any{"type": "history.messages", "req_id": "h3", "session_id": sid0, "limit": 1})
+	m = readMsg(t, c)
+	if m["type"] != "history.messages" {
+		t.Fatalf("want history.messages, got %v", m)
+	}
+	assertKeys(t, m, "type", "req_id", "session_id", "messages")
+	msgs, _ := m["messages"].([]any)
+	if len(msgs) != 1 {
+		t.Fatalf("messages = %v", m["messages"])
+	}
+	m0, _ := msgs[0].(map[string]any)
+	assertKeys(t, m0, "role", "text", "created_at")
+	if strField(t, m0, "role") != "assistant" {
+		t.Fatalf("role = %v", m0["role"])
+	}
+
+	// Полный транскрипт: 4 сообщения, роли чередуются.
+	sendMsg(t, c, map[string]any{"type": "history.messages", "req_id": "h4", "session_id": sid0})
+	m = readMsg(t, c)
+	if m["type"] != "history.messages" {
+		t.Fatalf("want history.messages, got %v", m)
+	}
+	msgs, _ = m["messages"].([]any)
+	if len(msgs) != 4 {
+		t.Fatalf("messages = %v", m["messages"])
+	}
+	wantRoles := []string{"user", "assistant", "user", "assistant"}
+	for i, want := range wantRoles {
+		mi, _ := msgs[i].(map[string]any)
+		if strField(t, mi, "role") != want {
+			t.Fatalf("role[%d] = %v, want %v", i, mi["role"], want)
+		}
+	}
+
+	// Неизвестная сессия — пустой массив, не ошибка.
+	sendMsg(t, c, map[string]any{"type": "history.messages", "req_id": "h5", "session_id": "nope"})
+	m = readMsg(t, c)
+	if m["type"] != "history.messages" {
+		t.Fatalf("want history.messages for unknown session, got %v", m)
+	}
+	msgs, _ = m["messages"].([]any)
+	if len(msgs) != 0 {
+		t.Fatalf("messages for unknown session = %v", m["messages"])
+	}
+
+	// Неизвестный агент — пустой список сессий.
+	sendMsg(t, c, map[string]any{"type": "history.sessions", "req_id": "h6", "agent": "nope"})
+	m = readMsg(t, c)
+	if m["type"] != "history.sessions" {
+		t.Fatalf("want history.sessions, got %v", m)
+	}
+	sessions, _ = m["sessions"].([]any)
+	if len(sessions) != 0 {
+		t.Fatalf("sessions for unknown agent = %v", m["sessions"])
+	}
+}
+
+func TestHistory_Unauthorized(t *testing.T) {
+	env := newTestEnv(t)
+	c := dial(t, env)
+
+	sendMsg(t, c, map[string]any{"type": "history.sessions", "req_id": "u0", "agent": "mock"})
+	m := readMsg(t, c)
+	if m["type"] != "auth.err" {
+		t.Fatalf("want auth.err, got %v", m)
+	}
+
+	sendMsg(t, c, map[string]any{"type": "history.messages", "req_id": "u1", "session_id": "x"})
+	m = readMsg(t, c)
+	if m["type"] != "auth.err" {
+		t.Fatalf("want auth.err, got %v", m)
+	}
+}
