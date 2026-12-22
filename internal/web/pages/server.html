@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hearth — сервер</title>
+<style>
+  :root { color-scheme: dark; }
+  body { font-family: system-ui, sans-serif; background: #14161a; color: #e8eaed; margin: 0; padding: 2rem; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin-top: 2rem; }
+  table { border-collapse: collapse; width: 100%; max-width: 44rem; }
+  th, td { text-align: left; padding: .4rem .8rem; border-bottom: 1px solid #2c3038; }
+  .muted { color: #9aa0a6; }
+  .code { font-family: monospace; font-size: 1.6rem; letter-spacing: .3em; }
+  button { background: #2d5bff; color: #fff; border: 0; border-radius: 6px; padding: .45rem .9rem; cursor: pointer; }
+  button.secondary { background: #33373f; }
+  input { background: #1e2126; color: #e8eaed; border: 1px solid #2c3038; border-radius: 6px; padding: .45rem .6rem; min-width: 16rem; }
+  .row { margin: .6rem 0; }
+  #msg { min-height: 1.2rem; }
+  .err { color: #ff6b6b; }
+  .ok { color: #69db7c; }
+</style>
+</head>
+<body>
+<h1>Hearth — сервер</h1>
+
+<p class="row">
+  <a href="/app/" style="color:#2d5bff;font-weight:600">Открыть PWA-интерфейс</a>
+  <span class="muted">— чат и история с телефона или ноутбука из любой точки мира</span>
+</p>
+<p class="row">
+  {{if .TunnelURL}}Адрес туннеля: <span class="code" style="font-size:1rem;letter-spacing:0">{{.TunnelURL}}</span>{{else}}<span class="muted">Туннель не запущен</span>{{end}}
+</p>
+
+<div class="row">
+  <input type="password" id="token" placeholder="Токен устройства (вводится один раз)">
+  <button class="secondary" onclick="saveToken()">Сохранить токен</button>
+  <span id="msg"></span>
+</div>
+
+<h2>Агенты</h2>
+<table>
+  <thead><tr><th>ID</th><th>Имя</th><th>Статус</th></tr></thead>
+  <tbody>
+  {{range .Agents}}
+    <tr><td>{{.ID}}</td><td>{{.Name}}</td><td data-status="{{.ID}}">{{.Status}}</td></tr>
+  {{else}}
+    <tr><td colspan="3" class="muted">нет агентов</td></tr>
+  {{end}}
+  </tbody>
+</table>
+
+<h2>Устройства</h2>
+<table>
+  <thead><tr><th>ID</th><th>Имя</th><th>Роль</th><th>Статус</th><th></th></tr></thead>
+  <tbody>
+  {{range .Devices}}
+    <tr>
+      <td>{{.ID}}</td><td>{{.Name}}</td><td>{{.Role}}</td>
+      <td>{{if .Revoked}}отозвано{{else}}активно{{end}}</td>
+      <td>{{if and (not .Revoked) (not .IsOwner)}}<button class="secondary" data-revoke="{{.ID}}">Отозвать</button>{{end}}</td>
+    </tr>
+  {{else}}
+    <tr><td colspan="5" class="muted">нет устройств</td></tr>
+  {{end}}
+  </tbody>
+</table>
+
+<h2>Код сопряжения</h2>
+{{if .Code}}
+  <p class="row">Активный код: <span class="code">{{.Code}}</span></p>
+  <p class="row muted">действует до {{.ExpiresAt}}</p>
+  <p class="row"><img src="{{.QRURL}}" alt="QR-код сопряжения" width="256" height="256"></p>
+{{else}}
+  <p class="row muted" id="no-code">Нет активного кода — нажмите «новый код».</p>
+{{end}}
+<p class="row"><button onclick="newCode()">Новый код</button></p>
+
+<script>
+"use strict";
+function getToken() { try { return localStorage.getItem("hearth_token") || ""; } catch (e) { return ""; } }
+function setMsg(text, cls) { var m = document.getElementById("msg"); m.textContent = text; m.className = cls || ""; }
+function saveToken() {
+  try { localStorage.setItem("hearth_token", document.getElementById("token").value.trim()); } catch (e) {}
+  setMsg("токен сохранён", "ok");
+}
+function api(path, body) {
+  return fetch(path, {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + getToken(), "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body)
+  }).then(function (r) {
+    return r.json().catch(function () { return {}; }).then(function (j) { return { status: r.status, body: j }; });
+  });
+}
+function newCode() {
+  api("/api/pair-code/new").then(function (res) {
+    if (res.status === 200) { location.reload(); return; }
+    setMsg(res.body.error || ("ошибка HTTP " + res.status), "err");
+  });
+}
+document.addEventListener("click", function (ev) {
+  var id = ev.target && ev.target.getAttribute ? ev.target.getAttribute("data-revoke") : null;
+  if (!id) return;
+  api("/api/devices/revoke", { device_id: id }).then(function (res) {
+    if (res.status === 200) { location.reload(); return; }
+    setMsg(res.body.error || ("ошибка HTTP " + res.status), "err");
+  });
+});
+function pollState() {
+  var token = getToken();
+  if (!token) return;
+  fetch("/api/server/state", { headers: { "Authorization": "Bearer " + token } })
+    .then(function (r) { return r.ok ? r.json() : null; })
+    .then(function (j) {
+      if (!j || !j.agents) return;
+      j.agents.forEach(function (a) {
+        var cell = document.querySelector('[data-status="' + a.id + '"]');
+        if (cell) cell.textContent = a.status;
+      });
+    })
+    .catch(function () {});
+}
+setInterval(pollState, 5000);
+try { document.getElementById("token").value = getToken(); } catch (e) {}
+</script>
+</body>
+</html>

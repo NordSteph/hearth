@@ -1,0 +1,621 @@
+// Hearth PWA — клиентская оболочка (фаза 4).
+//
+// Чистое ядро (parseHearthURI, nextBackoffMs, makeClientStore, authErrAction,
+// wsURLFor) покрыто тестами internal/web/app/app.test.mjs (node --test).
+// DOM-связка ниже работает только в браузере; в Node импорт безопасен.
+// Ресурсы раздаются демоном на /app/* и кэшируются service worker'ом (sw.js).
+
+export const STORAGE_KEY = 'hearth_client_v1';
+
+const BACKOFF_MIN_MS = 1000;
+const BACKOFF_MAX_MS = 30000;
+
+// --- чистое ядро -------------------------------------------------------------
+
+// Разбор ссылки сопряжения «hearth://host[:порт]#код».
+// Успех: {ok:true, server:'http://host[:порт]', code}; иначе {ok:false}.
+export function parseHearthURI(text) {
+  if (typeof text !== 'string') return { ok: false };
+  let u;
+  try {
+    u = new URL(text.trim());
+  } catch {
+    return { ok: false };
+  }
+  if (u.protocol !== 'hearth:') return { ok: false };
+  const host = u.hostname;
+  if (!host) return { ok: false };
+  const code = u.hash.slice(1);
+  if (!code) return { ok: false };
+  const port = u.port;
+  if (port !== '') {
+    const n = Number(port);
+    if (!Number.isInteger(n) || n < 1 || n > 65535) return { ok: false };
+  }
+  const server = 'http://' + host + (port !== '' ? ':' + port : '');
+  return { ok: true, server, code };
+}
+
+// Экспоненциальная задержка переподключения: 1с, 2с, 4с, …, потолок 30с.
+export function nextBackoffMs(attempt) {
+  const a = Math.max(1, Math.floor(Number(attempt) || 1));
+  return Math.min(BACKOFF_MIN_MS * 2 ** (a - 1), BACKOFF_MAX_MS);
+}
+
+// Хранилище учётных данных клиента: одна запись hearth_client_v1 в localStorage.
+// load() возвращает полную запись либо null (битый JSON / неполная схема).
+export function makeClientStore(storage) {
+  const FIELDS = ['server', 'token', 'device_id', 'device_name'];
+  return {
+    load() {
+      let raw = null;
+      try {
+        raw = storage.getItem(STORAGE_KEY);
+      } catch {
+        return null;
+      }
+      if (!raw) return null;
+      let rec;
+      try {
+        rec = JSON.parse(raw);
+      } catch {
+        return null;
+      }
+      if (!rec || typeof rec !== 'object') return null;
+      for (const k of FIELDS) {
+        if (typeof rec[k] !== 'string' || rec[k] === '') return null;
+      }
+      return {
+        server: rec.server,
+        token: rec.token,
+        device_id: rec.device_id,
+        device_name: rec.device_name,
+      };
+    },
+    save(rec) {
+      const out = {};
+      for (const k of FIELDS) out[k] = String(rec[k] ?? '');
+      storage.setItem(STORAGE_KEY, JSON.stringify(out));
+    },
+    clear() {
+      try {
+        storage.removeItem(STORAGE_KEY);
+      } catch {
+        // хранилище недоступно — нечего очищать
+      }
+    },
+  };
+}
+
+// Реакция на auth.err: отозванный/неизвестный токен — сброс хранилища и
+// возврат на экран сопряжения ('pairing'); любая иная ошибка — 'error'.
+export function authErrAction(message, store) {
+  const m = String(message || '').toLowerCase();
+  if (m.includes('отозван') || m.includes('неизвестн')) {
+    store.clear();
+    return 'pairing';
+  }
+  return 'error';
+}
+
+// Адрес WebSocket по адресу сервера: http→ws, https→wss, путь /ws.
+export function wsURLFor(server) {
+  const base = String(server || '').replace(/\/+$/, '');
+  if (base.startsWith('https://')) return 'wss://' + base.slice('https://'.length) + '/ws';
+  if (base.startsWith('http://')) return 'ws://' + base.slice('http://'.length) + '/ws';
+  return 'ws://' + base + '/ws';
+}
+
+// Пользовательский ввод адреса: «host[:порт]» → «http://host[:порт]»;
+// допускаются только http/https. Возвращает null при мусоре.
+export function normalizeServerInput(text) {
+  let s = String(text || '').trim().replace(/\/+$/, '');
+  if (!s) return null;
+  if (!/^https?:\/\//i.test(s)) s = 'http://' + s;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    if (!u.hostname) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+// --- модель представления и редьюсер (задача 4) ------------------------------
+
+// Представление клиента: агенты, сессии, стенограмма, активный поток чата.
+export function initialView() {
+  return { agents: [], sessions: [], messages: [], stream: null, sessionId: null };
+}
+
+// beginChat открывает новый запрос: добавляет сообщение пользователя
+// и включает поток с идентификатором reqId.
+export function beginChat(view, reqId, text) {
+  return {
+    ...view,
+    messages: view.messages.concat([{ role: 'user', text: String(text ?? '') }]),
+    stream: { reqId },
+  };
+}
+
+// applyServerMessage — чистая функция: применяет одно серверное
+// сообщение к представлению. Дельты со старым req_id игнорируются;
+// history.messages приходит от сервера «сначала новые» и разворачивается
+// хронологически. Неизвестные типы возвращают представление без изменений.
+export function applyServerMessage(view, msg) {
+  switch (msg && msg.type) {
+    case 'agents.list':
+      return { ...view, agents: msg.agents || [] };
+
+    case 'sessions.list':
+    case 'history.sessions':
+      return { ...view, sessions: msg.sessions || [] };
+
+    case 'history.messages': {
+      const chrono = (msg.messages || [])
+        .slice()
+        .reverse()
+        .map((m) => ({ role: m.role, text: m.text }));
+      return {
+        ...view,
+        messages: chrono,
+        stream: null,
+        sessionId: msg.session_id || view.sessionId,
+      };
+    }
+
+    case 'chat.delta': {
+      if (view.stream && msg.req_id !== view.stream.reqId) return view;
+      const messages = view.messages.slice();
+      const last = messages[messages.length - 1];
+      if (view.stream && last && last.role === 'assistant' && !last.done) {
+        messages[messages.length - 1] = { ...last, text: last.text + String(msg.text ?? '') };
+      } else {
+        messages.push({ role: 'assistant', text: String(msg.text ?? ''), done: false });
+      }
+      return {
+        ...view,
+        messages,
+        stream: { reqId: msg.req_id },
+        sessionId: msg.session_id || view.sessionId,
+      };
+    }
+
+    case 'chat.done': {
+      if (view.stream && msg.req_id !== view.stream.reqId) return view;
+      const messages = view.messages.slice();
+      const last = messages[messages.length - 1];
+      if (last && last.role === 'assistant' && !last.done) {
+        messages[messages.length - 1] = { ...last, done: true };
+      }
+      return {
+        ...view,
+        messages,
+        stream: null,
+        sessionId: msg.session_id || view.sessionId,
+      };
+    }
+
+    case 'chat.err': {
+      if (view.stream && msg.req_id !== view.stream.reqId) return view;
+      return {
+        ...view,
+        messages: view.messages.concat([{ role: 'error', text: String(msg.error || 'ошибка запроса') }]),
+        stream: null,
+      };
+    }
+
+    default:
+      return view;
+  }
+}
+
+// --- связка браузера ---------------------------------------------------------
+
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+  startApp();
+}
+
+function startApp() {
+  const $ = (id) => document.getElementById(id);
+  const store = makeClientStore(window.localStorage);
+
+  const state = {
+    ws: null,
+    attempt: 0,
+    rec: null, // сохранённая запись {server, token, device_id, device_name}
+    reconnectTimer: 0,
+    reqSeq: 0,
+    view: initialView(),
+    sessionsRequested: false,
+  };
+
+  // --- экраны и статус ---
+
+  function showScreen(name) {
+    for (const s of ['pair', 'chat', 'sessions']) {
+      $('screen-' + s).hidden = s !== name;
+    }
+    $('tabs').hidden = name === 'pair';
+  }
+
+  function setStatus(text, cls) {
+    const el = $('conn-status');
+    el.textContent = text;
+    el.className = cls || 'muted';
+  }
+
+  function showPairError(text) {
+    showScreen('pair');
+    setStatus('нет соединения');
+    const el = $('pair-err');
+    el.textContent = text;
+    el.hidden = false;
+  }
+
+  // --- сопряжение ---
+
+  function onPairOK(msg) {
+    state.rec = {
+      server: state.rec.server,
+      token: msg.token,
+      device_id: msg.device_id,
+      device_name: state.rec.device_name,
+    };
+    store.save(state.rec);
+    state.attempt = 0;
+    showScreen('chat');
+    setStatus('подключено', 'ok');
+  }
+
+  // --- аутентификация и переподключение ---
+
+  function connect(rec) {
+    if (!rec || !rec.token) {
+      showScreen('pair');
+      return;
+    }
+    clearTimeout(state.reconnectTimer);
+    if (state.ws) {
+      const old = state.ws;
+      old.onclose = old.onopen = old.onerror = old.onmessage = null;
+      try { old.close(); } catch { /* соединение уже мертво */ }
+    }
+    const ws = new WebSocket(wsURLFor(rec.server));
+    state.ws = ws;
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'auth', token: rec.token }));
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      handleServerMessage(msg);
+    };
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      setStatus('переподключение…');
+      state.attempt += 1;
+      state.reconnectTimer = setTimeout(() => {
+        const cur = store.load() || state.rec;
+        if (cur) connect(cur);
+        else showScreen('pair');
+      }, nextBackoffMs(state.attempt));
+    };
+    ws.onerror = () => { /* закрытие обработает onclose */ };
+  }
+
+  function handleServerMessage(msg) {
+    switch (msg.type) {
+      case 'pair.ok':
+        onPairOK(msg);
+        break;
+      case 'pair.err':
+        showPairError(msg.error || 'сервер отклонил код сопряжения');
+        break;
+      case 'auth.ok':
+        state.attempt = 0;
+        showScreen('chat');
+        setStatus('подключено', 'ok');
+        requestAgents();
+        break;
+      case 'auth.err': {
+        const action = authErrAction(msg.error, store);
+        if (action === 'pairing') {
+          state.rec = null;
+          showPairError(msg.error === 'токен отозван'
+            ? 'Сервер отозвал это устройство. Введите новый код.'
+            : 'Неверный токен. Введите код сопряжения заново.');
+        } else {
+          showPairError(msg.error || 'Ошибка аутентификации');
+        }
+        break;
+      }
+      case 'server.url':
+      case 'tunnel.url': {
+        // Сервер сменил адрес (запуск туннеля) — переподключаемся по новому.
+        const url = normalizeServerInput(msg.url);
+        if (!url) break;
+        if (state.rec) {
+          state.rec = { ...state.rec, server: url };
+          store.save(state.rec);
+        }
+        setStatus('туннель: ' + url + ' — переподключение…');
+        connect(state.rec || { server: url, token: '' });
+        break;
+      }
+      case 'agents.list': {
+        state.view = applyServerMessage(state.view, msg);
+        renderAgents();
+        if (!state.sessionsRequested) {
+          state.sessionsRequested = true;
+          requestSessions($('agent-select').value);
+        }
+        break;
+      }
+
+      case 'sessions.list':
+      case 'history.sessions':
+        state.view = applyServerMessage(state.view, msg);
+        renderSessions();
+        break;
+
+      case 'history.messages':
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        break;
+
+      case 'chat.delta':
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        break;
+
+      case 'chat.done':
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        requestSessions($('agent-select').value); // список сессий мог пополниться
+        break;
+
+      case 'chat.err': {
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        const lastMsg = state.view.messages[state.view.messages.length - 1];
+        if (lastMsg && lastMsg.role === 'error') {
+          const errEl = $('chat-err');
+          errEl.textContent = lastMsg.text;
+          errEl.hidden = false;
+        }
+        break;
+      }
+
+      default:
+        // device.revoke.* и прочие — в PWA не отображаются.
+        break;
+    }
+  }
+
+  function requestAgents() {
+    if (!state.ws || state.ws.readyState !== 1) return;
+    state.reqSeq += 1;
+    state.ws.send(JSON.stringify({ type: 'agents.list', req_id: 'r' + state.reqSeq }));
+  }
+
+  // --- чат и сессии (задача 4) -----------------------------------------------
+
+  function nextReqId() {
+    state.reqSeq += 1;
+    return 'r' + state.reqSeq;
+  }
+
+  function send(msg) {
+    if (!state.ws || state.ws.readyState !== 1) return false;
+    state.ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  function requestSessions(agent) {
+    send({ type: 'sessions.list', req_id: nextReqId(), agent: agent || '' });
+  }
+
+  function renderAgents() {
+    const sel = $('agent-select');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    for (const a of state.view.agents) {
+      const opt = document.createElement('option');
+      opt.value = a.id;
+      opt.textContent = a.name + (a.status && a.status !== 'online' ? ' (' + a.status + ')' : '');
+      sel.appendChild(opt);
+    }
+    if (prev && state.view.agents.some((a) => a.id === prev)) sel.value = prev;
+  }
+
+  function renderMessages() {
+    const box = $('messages');
+    box.innerHTML = '';
+    for (const m of state.view.messages) {
+      const div = document.createElement('div');
+      div.className = m.role === 'user' ? 'msg user'
+        : m.role === 'error' ? 'msg assistant err'
+        : 'msg assistant';
+      const role = document.createElement('span');
+      role.className = 'role';
+      role.textContent = m.role === 'user' ? 'Вы' : m.role === 'error' ? 'Ошибка' : 'Ассистент';
+      div.appendChild(role);
+      div.appendChild(document.createTextNode(m.text));
+      box.appendChild(div);
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function renderSessions() {
+    const list = $('session-list');
+    list.innerHTML = '';
+    $('sessions-empty').hidden = state.view.sessions.length > 0;
+    for (const s of state.view.sessions) {
+      const li = document.createElement('li');
+      const title = document.createElement('div');
+      title.textContent = s.title || s.id;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = s.updated_at || s.created_at || '';
+      li.appendChild(title);
+      li.appendChild(meta);
+      li.addEventListener('click', () => openSession(s.id));
+      list.appendChild(li);
+    }
+  }
+
+  function openSession(sessionId) {
+    state.view = { ...state.view, sessionId, messages: [], stream: null };
+    renderMessages();
+    send({ type: 'history.messages', req_id: nextReqId(), session_id: sessionId });
+    showScreen('chat');
+  }
+
+  // --- форма сопряжения ---
+
+  $('pair-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const server = normalizeServerInput($('in-server').value);
+    const code = $('in-code').value.trim();
+    const deviceName = $('in-device-name').value.trim() || 'устройство';
+    $('pair-err').hidden = true;
+    if (!server) {
+      showPairError('Неверный адрес сервера.');
+      return;
+    }
+    if (!code) {
+      showPairError('Введите код сопряжения.');
+      return;
+    }
+    state.rec = { server, token: '', device_id: '', device_name: deviceName };
+    setStatus('сопряжение…');
+    const ws = new WebSocket(wsURLFor(server));
+    state.ws = ws;
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'pair', code, device_name: deviceName }));
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type !== 'pair.ok' && msg.type !== 'pair.err') return;
+      state.ws = null;
+      try { ws.close(); } catch { /* не критично */ }
+      if (msg.type === 'pair.ok') {
+        onPairOK(msg);
+        connect(store.load());
+      } else {
+        showPairError(msg.error || 'сервер отклонил код сопряжения');
+      }
+    };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      if ($('screen-pair').hidden) showPairError('Сервер недоступен.');
+    };
+  });
+
+  // --- вкладки ---
+
+  $('tab-chat').addEventListener('click', () => showScreen('chat'));
+  $('tab-sessions').addEventListener('click', () => showScreen('sessions'));
+
+  // --- отправка сообщения и новый чат (задача 4) -----------------------------
+
+  $('chat-form').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const text = $('chat-input').value.trim();
+    if (!text) return;
+    const agent = $('agent-select').value;
+    if (!agent) {
+      const errEl = $('chat-err');
+      errEl.textContent = 'Нет ни одного агента — дождитесь подключения агента.';
+      errEl.hidden = false;
+      return;
+    }
+    $('chat-err').hidden = true;
+    state.reqSeq += 1;
+    const reqId = 'c' + state.reqSeq;
+    state.view = beginChat(state.view, reqId, text);
+    $('chat-input').value = '';
+    renderMessages();
+    send({ type: 'chat.send', req_id: reqId, agent, session_id: state.view.sessionId || '', text });
+  });
+
+  $('btn-new-chat').addEventListener('click', () => {
+    state.view = { ...initialView(), agents: state.view.agents, sessions: state.view.sessions };
+    $('chat-err').hidden = true;
+    renderMessages();
+    showScreen('chat');
+  });
+
+  // Периодическое обновление статусов агентов, пока соединение установлено.
+  setInterval(() => {
+    if (state.ws && state.ws.readyState === 1) requestAgents();
+  }, 10000);
+
+  // --- QR-сканер (BarcodeDetector, если доступен) ---
+
+  async function startScan() {
+    const area = $('qr-scan-area');
+    const video = $('qr-video');
+    const errEl = $('qr-scan-err');
+    area.hidden = false;
+    errEl.hidden = true;
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+      video.srcObject = stream;
+      await video.play();
+    } catch {
+      area.hidden = true;
+      errEl.textContent = 'Камера недоступна — введите код вручную.';
+      errEl.hidden = false;
+      return;
+    }
+    const detector = new window.BarcodeDetector({ formats: ['qr_code'] });
+    const tick = async () => {
+      if (area.hidden) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      try {
+        const codes = await detector.detect(video);
+        for (const c of codes) {
+          const r = parseHearthURI(c.rawValue);
+          if (r.ok) {
+            $('in-server').value = r.server;
+            $('in-code').value = r.code;
+            area.hidden = true;
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+        }
+      } catch { /* кадр не распознан — ждём следующий */ }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }
+
+  if ('BarcodeDetector' in window && navigator.mediaDevices) {
+    const btnScan = $('btn-scan');
+    btnScan.hidden = false;
+    btnScan.addEventListener('click', startScan);
+  }
+
+  // --- запуск ---
+
+  const saved = store.load();
+  if (saved && saved.token) {
+    state.rec = saved;
+    showScreen('chat');
+    setStatus('подключение…');
+    connect(saved);
+  } else {
+    showScreen('pair');
+  }
+}

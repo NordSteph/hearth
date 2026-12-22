@@ -1,0 +1,264 @@
+// Тесты PWA-клиента (фаза 4). Запуск: node --test из корня репозитория.
+// Покрывают чистое ядро app.js: разбор hearth://-ссылок, backoff, хранилище,
+// реакция на отзыв токена. DOM-логика проверяется вручную (ручная памятка).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  parseHearthURI,
+  nextBackoffMs,
+  makeClientStore,
+  STORAGE_KEY,
+  authErrAction,
+  wsURLFor,
+  initialView,
+  beginChat,
+  applyServerMessage,
+} from './app.js';
+
+// --- разбор hearth://host#code ----------------------------------------------
+
+test('parseHearthURI: host с портом и код', () => {
+  const r = parseHearthURI('hearth://127.0.0.1:8787#K7M2PQ');
+  assert.equal(r.ok, true);
+  assert.equal(r.server, 'http://127.0.0.1:8787');
+  assert.equal(r.code, 'K7M2PQ');
+});
+
+test('parseHearthURI: host без порта', () => {
+  const r = parseHearthURI('hearth://hearth.example.com#AB12CD');
+  assert.equal(r.ok, true);
+  assert.equal(r.server, 'http://hearth.example.com');
+  assert.equal(r.code, 'AB12CD');
+});
+
+test('parseHearthURI: localhost-имя', () => {
+  const r = parseHearthURI('hearth://localhost:8787#XY99');
+  assert.equal(r.ok, true);
+  assert.equal(r.server, 'http://localhost:8787');
+});
+
+test('parseHearthURI: пустой код — ошибка', () => {
+  const r = parseHearthURI('hearth://127.0.0.1:8787#');
+  assert.equal(r.ok, false);
+});
+
+test('parseHearthURI: чужая схема — ошибка', () => {
+  assert.equal(parseHearthURI('https://example.com#AB12').ok, false);
+  assert.equal(parseHearthURI('ws://example.com#AB12').ok, false);
+});
+
+test('parseHearthURI: неверный порт — ошибка', () => {
+  assert.equal(parseHearthURI('hearth://host:99999#AB12').ok, false);
+  assert.equal(parseHearthURI('hearth://host:0#AB12').ok, false);
+});
+
+test('parseHearthURI: пустой host и мусор — ошибка', () => {
+  assert.equal(parseHearthURI('hearth://#AB12').ok, false);
+  assert.equal(parseHearthURI('совсем не ссылка').ok, false);
+  assert.equal(parseHearthURI('').ok, false);
+});
+
+// --- backoff reconnect -------------------------------------------------------
+
+test('nextBackoffMs: экспонента 1с..30с', () => {
+  const seq = [];
+  for (let a = 1; a <= 8; a++) seq.push(nextBackoffMs(a));
+  assert.deepEqual(seq, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+});
+
+test('nextBackoffMs: нулевые/отрицательные попытки — минимальная задержка', () => {
+  assert.equal(nextBackoffMs(0), 1000);
+  assert.equal(nextBackoffMs(-3), 1000);
+});
+
+// --- хранилище hearth_client_v1 ----------------------------------------------
+
+function memStorage() {
+  const m = new Map();
+  return {
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => m.set(k, String(v)),
+    removeItem: (k) => m.delete(k),
+  };
+}
+
+test('хранилище: запись и чтение полной схемы', () => {
+  const st = memStorage();
+  const store = makeClientStore(st);
+  const rec = { server: 'http://127.0.0.1:8787', token: 'tok', device_id: 'dev-1', device_name: 'телефон' };
+  store.save(rec);
+  assert.deepEqual(store.load(), rec);
+});
+
+test('хранилище: ключ записи — hearth_client_v1', () => {
+  const st = memStorage();
+  const store = makeClientStore(st);
+  store.save({ server: 'http://h', token: 't', device_id: 'd', device_name: 'n' });
+  assert.ok(st.getItem(STORAGE_KEY) !== null);
+  assert.equal(STORAGE_KEY, 'hearth_client_v1');
+});
+
+test('хранилище: битый JSON — load возвращает null', () => {
+  const st = memStorage();
+  st.setItem(STORAGE_KEY, '{не json');
+  assert.equal(makeClientStore(st).load(), null);
+});
+
+test('хранилище: неполная схема — load возвращает null', () => {
+  const st = memStorage();
+  st.setItem(STORAGE_KEY, JSON.stringify({ server: 'http://h', token: 't' }));
+  assert.equal(makeClientStore(st).load(), null);
+});
+
+test('хранилище: clear удаляет запись', () => {
+  const st = memStorage();
+  const store = makeClientStore(st);
+  store.save({ server: 'http://h', token: 't', device_id: 'd', device_name: 'n' });
+  store.clear();
+  assert.equal(store.load(), null);
+  assert.equal(st.getItem(STORAGE_KEY), null);
+});
+
+// --- реакция на auth.err ------------------------------------------------------
+
+test('authErrAction: отозванный токен — сброс хранилища и экран сопряжения', () => {
+  const st = memStorage();
+  const store = makeClientStore(st);
+  store.save({ server: 'http://h', token: 't', device_id: 'd', device_name: 'n' });
+  const action = authErrAction('токен отозван', store);
+  assert.equal(action, 'pairing');
+  assert.equal(store.load(), null);
+});
+
+test('authErrAction: неизвестный токен — тоже сброс', () => {
+  const st = memStorage();
+  const store = makeClientStore(st);
+  store.save({ server: 'http://h', token: 't', device_id: 'd', device_name: 'n' });
+  assert.equal(authErrAction('неизвестный токен', store), 'pairing');
+  assert.equal(store.load(), null);
+});
+
+test('authErrAction: иная ошибка — без сброса', () => {
+  const st = memStorage();
+  const store = makeClientStore(st);
+  store.save({ server: 'http://h', token: 't', device_id: 'd', device_name: 'n' });
+  assert.equal(authErrAction('сервер перегружен', store), 'error');
+  assert.ok(store.load() !== null);
+});
+
+// --- адрес WS -----------------------------------------------------------------
+
+test('wsURLFor: http→ws, https→wss, путь /ws', () => {
+  assert.equal(wsURLFor('http://127.0.0.1:8787'), 'ws://127.0.0.1:8787/ws');
+  assert.equal(wsURLFor('https://abc.trycloudflare.com'), 'wss://abc.trycloudflare.com/ws');
+});
+
+// --- задача 4: модель представления и редьюсер серверных сообщений -----------
+
+test('редьюсер: agents.list обновляет список агентов', () => {
+  const v = applyServerMessage(initialView(), {
+    type: 'agents.list', req_id: 'r1',
+    agents: [{ id: 'a1', name: 'Hermes', status: 'online' }],
+  });
+  assert.equal(v.agents.length, 1);
+  assert.equal(v.agents[0].name, 'Hermes');
+});
+
+test('редьюсер: beginChat добавляет сообщение пользователя и открывает поток', () => {
+  const v = beginChat(initialView(), 'c1', 'привет');
+  assert.equal(v.messages.length, 1);
+  assert.deepEqual(v.messages[0], { role: 'user', text: 'привет' });
+  assert.equal(v.stream.reqId, 'c1');
+});
+
+test('редьюсер: chat.delta создаёт сообщение ассистента и извлекает session_id', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'З' });
+  assert.equal(v.messages.length, 2);
+  assert.deepEqual(v.messages[1], { role: 'assistant', text: 'З', done: false });
+  assert.equal(v.sessionId, 's-9');
+});
+
+test('редьюсер: дельты дописываются по порядку', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'З' });
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'дра' });
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'вствуйте' });
+  assert.equal(v.messages.length, 2);
+  assert.equal(v.messages[1].text, 'Здравствуйте');
+});
+
+test('редьюсер: дельта со старым req_id игнорируется', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'А' });
+  const before = v;
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c0', session_id: 's-9', text: 'Б' });
+  assert.deepEqual(v, before);
+  assert.equal(v.messages[1].text, 'А');
+});
+
+test('редьюсер: chat.done завершает сообщение и очищает поток', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', session_id: 's-9', text: 'ок' });
+  v = applyServerMessage(v, { type: 'chat.done', req_id: 'c1', session_id: 's-9' });
+  assert.equal(v.messages[1].done, true);
+  assert.equal(v.stream, null);
+  assert.equal(v.sessionId, 's-9');
+});
+
+test('редьюсер: chat.done без дельт не ломает представление', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.done', req_id: 'c1', session_id: 's-9' });
+  assert.equal(v.messages.length, 1);
+  assert.equal(v.stream, null);
+});
+
+test('редьюсер: chat.err записывает ошибку и очищает поток', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.err', req_id: 'c1', error: 'агент недоступен' });
+  assert.equal(v.messages.length, 2);
+  assert.deepEqual(v.messages[1], { role: 'error', text: 'агент недоступен' });
+  assert.equal(v.stream, null);
+});
+
+test('редьюсер: history.messages разворачивается хронологически', () => {
+  const v = applyServerMessage(initialView(), {
+    type: 'history.messages', req_id: 'r2', session_id: 's-1',
+    messages: [
+      { role: 'assistant', text: 'второе', created_at: '2026-12-22T10:00:02Z' },
+      { role: 'user', text: 'первое', created_at: '2026-12-22T10:00:01Z' },
+    ],
+  });
+  assert.equal(v.messages.length, 2);
+  assert.equal(v.messages[0].text, 'первое');
+  assert.equal(v.messages[1].text, 'второе');
+  assert.equal(v.sessionId, 's-1');
+});
+
+test('редьюсер: history.messages сбрасывает поток', () => {
+  let v = beginChat(initialView(), 'c1', 'привет');
+  v = applyServerMessage(v, { type: 'chat.delta', req_id: 'c1', text: 'А' });
+  v = applyServerMessage(v, { type: 'history.messages', req_id: 'r2', session_id: 's-1', messages: [] });
+  assert.equal(v.stream, null);
+  assert.equal(v.messages.length, 0);
+});
+
+test('редьюсер: sessions.list и history.sessions обновляют список сессий', () => {
+  let v = applyServerMessage(initialView(), {
+    type: 'sessions.list', req_id: 'r3',
+    sessions: [{ id: 's-1', title: 'Разговор', updated_at: '2026-12-22T10:00:00Z' }],
+  });
+  assert.equal(v.sessions.length, 1);
+  v = applyServerMessage(v, {
+    type: 'history.sessions', req_id: 'r4', agent: 'a1',
+    sessions: [{ id: 's-2', title: 'Второй', created_at: '2026-12-22T10:05:00Z' }],
+  });
+  assert.equal(v.sessions.length, 1);
+  assert.equal(v.sessions[0].id, 's-2');
+});
+
+test('редьюсер: неизвестный тип сообщения — представление не меняется', () => {
+  const v0 = initialView();
+  const v = applyServerMessage(v0, { type: 'device.revoke.ok', req_id: 'x' });
+  assert.equal(v, v0);
+});

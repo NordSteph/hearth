@@ -2,6 +2,9 @@
 hearthd.exe
 *.exe
 bin/
+# source package internal/tunnel/bin (downloader) is NOT a build artifact
+!internal/tunnel/bin/
+!internal/tunnel/bin/**
 
 # controller workspace — never commit
 .superpowers/

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#14161a">
+  <title>Hearth</title>
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="icon" href="/app/icon-192.png" type="image/png">
+  <link rel="apple-touch-icon" href="/app/icon-192.png">
+  <link rel="stylesheet" href="/app/style.css">
+</head>
+<body>
+  <header>
+    <h1>Hearth</h1>
+    <div id="conn-status" class="muted">нет соединения</div>
+  </header>
+
+  <main>
+    <!-- Экран сопряжения -->
+    <section id="screen-pair" hidden>
+      <h2>Сопряжение с сервером</h2>
+      <p class="muted">Отсканируйте QR-код на сервер-странице или введите
+        код сопряжения и адрес сервера вручную.</p>
+
+      <div id="qr-scan-area" hidden>
+        <video id="qr-video" playsinline muted></video>
+        <p id="qr-scan-err" class="err" hidden></p>
+      </div>
+      <button id="btn-scan" class="secondary" hidden>Сканировать QR-код</button>
+
+      <form id="pair-form">
+        <label>Адрес сервера
+          <input id="in-server" type="text" inputmode="url"
+                 placeholder="https://… или http://127.0.0.1:8787" required>
+        </label>
+        <label>Код сопряжения
+          <input id="in-code" type="text" autocomplete="off"
+                 placeholder="код из QR-кода" required>
+        </label>
+        <label>Имя устройства
+          <input id="in-device-name" type="text" autocomplete="off"
+                 placeholder="мой телефон">
+        </label>
+        <button type="submit">Сопряжение</button>
+        <p id="pair-err" class="err" hidden></p>
+      </form>
+    </section>
+
+    <!-- Экран чата -->
+    <section id="screen-chat" hidden>
+      <div class="row">
+        <label>Агент
+          <select id="agent-select"></select>
+        </label>
+        <button id="btn-new-chat" class="secondary">Новый чат</button>
+      </div>
+      <div id="messages" aria-live="polite"></div>
+      <form id="chat-form">
+        <input id="chat-input" type="text" autocomplete="off"
+               placeholder="сообщение…" required>
+        <button type="submit">Отправить</button>
+      </form>
+      <p id="chat-err" class="err" hidden></p>
+    </section>
+
+    <!-- Экран сессий -->
+    <section id="screen-sessions" hidden>
+      <h2>Сессии</h2>
+      <ul id="session-list"></ul>
+      <p id="sessions-empty" class="muted" hidden>Сессий пока нет.</p>
+    </section>
+  </main>
+
+  <nav id="tabs" hidden>
+    <button id="tab-chat" class="secondary">Чат</button>
+    <button id="tab-sessions" class="secondary">Сессии</button>
+  </nav>
+
+  <script type="module" src="/app/app.js"></script>
+</body>
+</html>

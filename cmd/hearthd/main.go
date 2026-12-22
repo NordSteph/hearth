@@ -1,41 +1,288 @@
-// Command hearthd is the Hearth daemon gateway.
+// Command hearthd is the Hearth daemon gateway: it wires the config,
+// store, pairing service, adapter registry, hub and web server into a
+// single process and serves them on cfg.ListenAddr.
+//
+// Phase 2 (Task 5): adapters are built from the structured "adapters"
+// config section (mock | hermes | openclaw). A construction error of one
+// adapter never crashes the daemon: it is logged (without secrets) and
+// skipped; the remaining adapters still register. Startup discovery runs
+// in a goroutine and only logs liveness — registration does not depend
+// on it.
+//
+// Graceful shutdown (controller ruling, Task 7): SIGINT/SIGTERM trigger
+// http.Server.Shutdown with a ~5s timeout, then store.Close() runs and
+// the process exits 0.
+//
+// Phase 3 (Task 2): the cloudflared quick tunnel is wired from the
+// "tunnel" config section (disabled by default). The pinned binary is
+// downloaded and cached by internal/tunnel/bin; a tunnel failure is logged
+// and surfaced via the "tunnel" field of GET /api/server/state without
+// crashing the daemon.
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"log"
+	"net/http"
 	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
 
+	"github.com/NordSteph/hearth/internal/adapter"
+	"github.com/NordSteph/hearth/internal/adapter/hermes"
+	"github.com/NordSteph/hearth/internal/adapter/mock"
+	"github.com/NordSteph/hearth/internal/adapter/openclaw"
+	"github.com/NordSteph/hearth/internal/beacon"
 	"github.com/NordSteph/hearth/internal/config"
+	"github.com/NordSteph/hearth/internal/discovery"
+	"github.com/NordSteph/hearth/internal/hub"
+	"github.com/NordSteph/hearth/internal/pairing"
+	"github.com/NordSteph/hearth/internal/store"
+	"github.com/NordSteph/hearth/internal/web"
 )
 
 // version is overridden at build time; "dev" for local builds.
 var version = "dev"
 
+// dbName is the SQLite file created inside the data directory.
+const dbName = "hearth.db"
+
+// OpenClaw device identity/token files inside the data directory.
+const (
+	openclawIdentityFileName = "openclaw-device.json"
+	openclawTokenFileName    = "openclaw-device-token.json"
+)
+
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "hearthd:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	dataDir := flag.String("data-dir", "", "data directory (default %APPDATA%\\Hearth)")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("hearth", version)
-		return
+		return nil
 	}
 
 	if *dataDir != "" {
 		if err := os.Setenv("HEARTH_DATA_DIR", *dataDir); err != nil {
-			fmt.Fprintln(os.Stderr, "hearthd:", err)
-			os.Exit(1)
+			return err
 		}
 	}
 
 	cfg, err := config.Load()
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "hearthd:", err)
-		os.Exit(1)
+		return err
 	}
-	_ = cfg // daemon not implemented yet; config is loaded and validated
 
-	fmt.Fprintln(os.Stderr, "daemon not implemented yet")
-	os.Exit(0)
+	st, err := store.New(filepath.Join(cfg.DataDir, dbName))
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer st.Close()
+
+	ps := pairing.New(st)
+
+	reg := adapter.NewRegistry()
+	buildAdapters(cfg, reg)
+	startDiscovery(cfg)
+
+	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st})
+	srv := web.New(h, ps, reg, st, cfg)
+
+	// First launch: with an empty device list, create an owner pair code
+	// and seed it into the web holder so the page and QR show something.
+	// Without this bootstrap there is no way to obtain the first token:
+	// POST /api/pair-code/new is owner-only (chicken-and-egg).
+	if err := bootstrapOwner(ps, srv, st); err != nil {
+		return err
+	}
+
+	// Фаза 3, задача 5: cloudflared quick-туннель (tunnel.enabled, по
+	// умолчанию выключен) + LAN-маяк «HEARTH1 <url>» (internal/beacon),
+	// анонсирующий публичный URL в локальной сети, и WS-уведомление
+	// tunnel.url для подключённых клиентов. Ошибка туннеля не роняет
+	// демон; состояние видно через GET /api/server/state (поле
+	// "tunnel"). stopTunnel и маяк гасятся при остановке.
+	var bcn *beacon.Beacon
+	if cfg.Tunnel.Enabled {
+		bcn = newBeacon(cfg)
+		bcnCtx, bcnCancel := context.WithCancel(context.Background())
+		go bcn.Start(bcnCtx)
+		defer bcnCancel()
+		defer bcn.Close()
+	}
+	tunnelStatus, stopTunnel := startTunnelWithHook(cfg, log.Printf, func(url string) {
+		if bcn != nil {
+			bcn.Announce(url)
+		}
+		h.BroadcastTunnelURL(url)
+	})
+	srv.SetTunnelStatus(tunnelStatus)
+	defer stopTunnel()
+
+	httpSrv := &http.Server{
+		Addr:    cfg.ListenAddr,
+		Handler: srv.Handler(),
+	}
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("hearthd %s listening on %s (data dir: %s)", version, cfg.ListenAddr, cfg.DataDir)
+		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("listen: %w", err)
+		}
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case sig := <-sigCh:
+		log.Printf("hearthd: %s received, shutting down", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := httpSrv.Shutdown(ctx); err != nil {
+			return fmt.Errorf("shutdown: %w", err)
+		}
+		// store.Close() runs via defer; exit 0 (controller ruling, Task 7).
+		return nil
+	}
+}
+
+// buildAdapters constructs every adapter from the structured config and
+// registers it in reg. A construction error of ONE adapter never crashes
+// the daemon: the error is logged (without secrets — only ENV variable
+// NAMES may appear in messages) and that adapter is skipped; the rest
+// still register.
+func buildAdapters(cfg *config.Config, reg *adapter.Registry) {
+	for _, e := range cfg.Agents {
+		switch e.Type {
+		case config.AdapterTypeMock:
+			reg.Register(mock.New())
+			log.Printf("hearthd: adapter %q registered (mock)", adapterName(e))
+		case config.AdapterTypeHermes:
+			a, err := hermes.New(hermes.Config{
+				BaseURL:   e.BaseURL,
+				APIKeyEnv: e.APIKeyEnv,
+				AgentID:   "hermes",
+				AgentName: adapterName(e),
+			})
+			if err != nil {
+				// Явная ветка «не роняем демон»: ошибка конструирования
+				// одного адаптера — это лог-строка (без секретов) и пропуск.
+				log.Printf("hearthd: hermes adapter %q skipped: %v", adapterName(e), err)
+				continue
+			}
+			reg.Register(a)
+			log.Printf("hearthd: adapter %q registered (hermes at %s)", adapterName(e), e.BaseURL)
+		case config.AdapterTypeOpenClaw:
+			// Токен читается из ENV по имени из конфига; пустое значение
+			// допустимо (device-only режим). Значение не логируется.
+			a, err := openclaw.New(openclaw.AdapterConfig{
+				WSURL:        e.BaseURL,
+				GatewayToken: os.Getenv(e.TokenEnv),
+				IdentityPath: filepath.Join(cfg.DataDir, openclawIdentityFileName),
+				TokenPath:    filepath.Join(cfg.DataDir, openclawTokenFileName),
+				AgentID:      "openclaw",
+				AgentName:    adapterName(e),
+			})
+			if err != nil {
+				// Явная ветка «не роняем демон»: см. ветку hermes выше.
+				log.Printf("hearthd: openclaw adapter %q skipped: %v", adapterName(e), err)
+				continue
+			}
+			reg.Register(a)
+			log.Printf("hearthd: adapter %q registered (openclaw at %s)", adapterName(e), e.BaseURL)
+		default:
+			// Достижимо только при ручном конструировании Config:
+			// config.Load валидирует type раньше (applyDefaults).
+			log.Printf("hearthd: unknown adapter type %q, skipping", e.Type)
+		}
+	}
+}
+
+// adapterName возвращает отображаемое имя адаптера: имя из конфига или
+// дефолт типа (совпадает с дефолтами конструкторов адаптеров).
+func adapterName(e config.AdapterEntry) string {
+	if e.Name != "" {
+		return e.Name
+	}
+	switch e.Type {
+	case config.AdapterTypeHermes:
+		return "Hermes"
+	case config.AdapterTypeOpenClaw:
+		return "OpenClaw"
+	default:
+		return e.Type
+	}
+}
+
+// startDiscovery probes the configured hermes/openclaw targets in a
+// goroutine and logs which ones are alive. Adapter registration does NOT
+// depend on discovery: buildAdapters registers every adapter regardless
+// of probe outcome; the adapter Status reflects liveness.
+func startDiscovery(cfg *config.Config) {
+	var targets []discovery.Target
+	for _, e := range cfg.Agents {
+		if e.Type == config.AdapterTypeMock || e.BaseURL == "" {
+			continue
+		}
+		targets = append(targets, discovery.Target{
+			Type:    e.Type,
+			Name:    adapterName(e),
+			BaseURL: e.BaseURL,
+		})
+	}
+	if len(targets) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), discovery.DefaultTimeout+2*time.Second)
+		defer cancel()
+		alive := discovery.Discover(ctx, targets, discovery.DefaultTimeout)
+		if len(alive) == 0 {
+			log.Printf("hearthd: discovery: no agents responded (%d targets probed)", len(targets))
+			return
+		}
+		names := make([]string, 0, len(alive))
+		for _, a := range alive {
+			names = append(names, a.Name+" ("+a.Type+")")
+		}
+		log.Printf("hearthd: discovery: alive agents: %s", strings.Join(names, ", "))
+	}()
+}
+
+// bootstrapOwner creates an owner pair code on a fresh install (no devices
+// in the store) and seeds it into the web server's in-memory holder, so
+// the page and QR endpoint have a code to show from the very first launch.
+func bootstrapOwner(ps *pairing.Service, srv *web.Server, st *store.Store) error {
+	devs, err := st.ListDevices()
+	if err != nil {
+		return fmt.Errorf("list devices: %w", err)
+	}
+	if len(devs) > 0 {
+		return nil
+	}
+	code, expiresAt, err := ps.NewCode(store.RoleOwner, "bootstrap")
+	if err != nil {
+		return fmt.Errorf("bootstrap pair code: %w", err)
+	}
+	srv.SeedCode(code, expiresAt)
+	log.Printf("hearthd: first launch, owner pair code %s (expires %s)", code, expiresAt.Format(time.RFC3339))
+	return nil
 }
