@@ -513,3 +513,151 @@ func TestHolderNotPersistedAcrossRestart(t *testing.T) {
 		t.Errorf("after restart: /qr.png status = %d, want 400 (holder must be empty)", resp.StatusCode)
 	}
 }
+
+// --- PWA-раздача (фаза 4, задача 2) ----------------------------------------
+
+// TestPWAAssets проверяет, что демон раздаёт оболочку PWA на /app/*:
+// каждый ресурс — 200, верный Content-Type, непустое тело.
+func TestPWAAssets(t *testing.T) {
+	env := newTestEnv(t)
+	cases := []struct {
+		path  string
+		ctype string
+	}{
+		{"/app/", "text/html"},
+		{"/app", "text/html"},
+		{"/app/index.html", "text/html"},
+		{"/app/app.js", "text/javascript"},
+		{"/app/style.css", "text/css"},
+		{"/app/manifest.webmanifest", "application/manifest+json"},
+		{"/app/sw.js", "text/javascript"},
+		{"/app/icon-192.png", "image/png"},
+		{"/app/icon-512.png", "image/png"},
+	}
+	for _, cs := range cases {
+		resp, err := http.Get(env.srv.URL + cs.path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", cs.path, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status = %d, want 200", cs.path, resp.StatusCode)
+			continue
+		}
+		ct := resp.Header.Get("Content-Type")
+		if !strings.HasPrefix(ct, cs.ctype) {
+			t.Errorf("GET %s: Content-Type = %q, want prefix %q", cs.path, ct, cs.ctype)
+		}
+		if len(body) == 0 {
+			t.Errorf("GET %s: empty body", cs.path)
+		}
+	}
+	// Неизвестный путь внутри /app — 404, а не чужой файл.
+	resp, err := http.Get(env.srv.URL + "/app/nope.txt")
+	if err != nil {
+		t.Fatalf("GET /app/nope.txt: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("GET /app/nope.txt: status = %d, want 404", resp.StatusCode)
+	}
+}
+
+// TestPWASwNoCache — скрипт service worker должен отдаваться со свежим
+// заголовком Cache-Control: no-cache.
+func TestPWASwNoCache(t *testing.T) {
+	env := newTestEnv(t)
+	resp, err := http.Get(env.srv.URL + "/app/sw.js")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp.Body.Close()
+	cc := resp.Header.Get("Cache-Control")
+	if !strings.Contains(cc, "no-cache") {
+		t.Errorf("sw.js Cache-Control = %q, want no-cache", cc)
+	}
+}
+
+// TestPWAManifest — манифест: валидный JSON, name, start_url=/app/,
+// display=standalone, иконки 192 и 512.
+func TestPWAManifest(t *testing.T) {
+	env := newTestEnv(t)
+	resp, err := http.Get(env.srv.URL + "/app/manifest.webmanifest")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	defer resp.Body.Close()
+	var m struct {
+		Name      string `json:"name"`
+		ShortName string `json:"short_name"`
+		StartURL  string `json:"start_url"`
+		Display   string `json:"display"`
+		Icons     []struct {
+			Src   string `json:"src"`
+			Sizes string `json:"sizes"`
+			Type  string `json:"type"`
+		} `json:"icons"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&m); err != nil {
+		t.Fatalf("manifest decode: %v", err)
+	}
+	if m.Name != "Hearth" {
+		t.Errorf("name = %q, want Hearth", m.Name)
+	}
+	if m.StartURL != "/app/" {
+		t.Errorf("start_url = %q, want /app/", m.StartURL)
+	}
+	if m.Display != "standalone" {
+		t.Errorf("display = %q, want standalone", m.Display)
+	}
+	found := map[string]bool{}
+	for _, ic := range m.Icons {
+		if ic.Type != "image/png" {
+			t.Errorf("icon %s: type = %q, want image/png", ic.Src, ic.Type)
+		}
+		found[ic.Sizes] = true
+	}
+	for _, want := range []string{"192x192", "512x512"} {
+		if !found[want] {
+			t.Errorf("manifest icons missing size %s (found %v)", want, found)
+		}
+	}
+}
+
+// TestPWAServiceWorker — sw.js перечисляет shell-ресурсы в кэше.
+func TestPWAServiceWorker(t *testing.T) {
+	env := newTestEnv(t)
+	resp, err := http.Get(env.srv.URL + "/app/sw.js")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	for _, res := range []string{
+		"/app/", "/app/app.js", "/app/style.css",
+		"/app/manifest.webmanifest", "/app/icon-192.png", "/app/icon-512.png",
+	} {
+		if !strings.Contains(string(body), res) {
+			t.Errorf("sw.js missing shell resource %s", res)
+		}
+	}
+}
+
+// TestPWAIndexNoTokens — статическая index.html не содержит токенов и
+// секретов (они живут только в localStorage клиента и в БД сервера).
+func TestPWAIndexNoTokens(t *testing.T) {
+	env := newTestEnv(t)
+	resp, err := http.Get(env.srv.URL + "/app/")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	s := string(body)
+	for _, bad := range []string{"Bearer", "hearth_token", "token"} {
+		if strings.Contains(s, bad) {
+			t.Errorf("index.html contains %q — tokens must not appear in HTML", bad)
+		}
+	}
+}

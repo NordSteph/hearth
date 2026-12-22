@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,12 @@ import (
 
 //go:embed pages/server.html
 var pageFS embed.FS
+
+// Ресурсы PWA-клиента (фаза 4). Перечислены явно — тестовые файлы
+// (app.test.mjs) в бинарник не попадают.
+//
+//go:embed app/index.html app/app.js app/style.css app/manifest.webmanifest app/sw.js app/icon-192.png app/icon-512.png
+var appFS embed.FS
 
 var pageTmpl = template.Must(template.ParseFS(pageFS, "pages/server.html"))
 
@@ -99,6 +106,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", s.handlePage)
 	mux.Handle("/ws", s.hub.Handler())
 	mux.HandleFunc("GET /qr.png", s.handleQR)
+	// PWA-клиент (фаза 4): оболочка на /app/*; /app без слэша — тоже страница.
+	mux.HandleFunc("GET /app/", s.handlePWA)
+	mux.HandleFunc("GET /app", s.handlePWA)
 	mux.HandleFunc("POST /api/pair-code/new", s.handleNewCode)
 	mux.HandleFunc("POST /api/devices/revoke", s.handleRevoke)
 	mux.HandleFunc("GET /api/server/state", s.handleState)
@@ -240,6 +250,47 @@ func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "image/png")
 	_, _ = w.Write(png)
+}
+
+// --- PWA-клиент (/app/*) ----------------------------------------------------
+
+// pwaContentTypes — соответствия расширений и Content-Type. Ресурсы,
+// которых нет ни в карте, ни в appFS, отдают 404.
+var pwaContentTypes = map[string]string{
+	".html":        "text/html; charset=utf-8",
+	".js":          "text/javascript; charset=utf-8",
+	".css":         "text/css; charset=utf-8",
+	".webmanifest": "application/manifest+json; charset=utf-8",
+	".png":         "image/png",
+}
+
+// handlePWA раздаёт статические ресурсы PWA из embedded-файловой системы.
+// /app и /app/ отдают index.html; sw.js — со свежим заголовком Cache-Control.
+// Чужих файлов в appFS нет, поэтому обход пути невозможен: ServeMux
+// нормализует запрос, а ReadFile ищет точное имя.
+func (s *Server) handlePWA(w http.ResponseWriter, r *http.Request) {
+	// embed.FS — безкорневая ФС: пути относительны каталога пакета, без «/».
+	p := strings.TrimPrefix(r.URL.Path, "/")
+	if p == "" || p == "app" || p == "app/" {
+		p = "app/index.html"
+	}
+	data, err := appFS.ReadFile(p)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	ctype, ok := pwaContentTypes[strings.ToLower(path.Ext(p))]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ctype)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if p == "app/sw.js" {
+		// Скрипт service worker должен быть всегда свежим.
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	_, _ = w.Write(data)
 }
 
 // --- /api/* -----------------------------------------------------------------
