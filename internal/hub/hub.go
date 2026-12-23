@@ -390,11 +390,11 @@ func (c *client) handleAgentsList(ctx context.Context, m envelope) {
 // carry the store session id, which is what ListMessages queries. When the
 // client sends a session_id, it is passed to the agent and mirrored into
 // the store if unknown, so continuations persist.
-// handleChatSend processes chat.send messages.
-// For agents that implement adapter.SessionCreator (like hermesgw), a new
-// session is created on the agent side and its id is used directly, without
-// mirroring into the store. Otherwise, the hub generates a store-local id
-// and lets the agent create its own session or reuse it.
+//
+// Hearth v1, этап 3: for agents that implement adapter.SessionCreator
+// (like hermesgw), a new session is created on the agent side and its
+// agent-issued id becomes the session id; the session is mirrored into the
+// store so persistence (AddMessage and the stream) keeps working.
 func (c *client) handleChatSend(ctx context.Context, m envelope, dev pairing.Device) {
 	agent, err := c.hub.cfg.Registry.Get(m.Agent)
 	if err != nil {
@@ -412,6 +412,12 @@ func (c *client) handleChatSend(ctx context.Context, m envelope, dev pairing.Dev
 			return
 		}
 		sid = agentSid
+		// Mirror the agent-side session into the store: AddMessage below
+		// and the stream persistence both require the session to exist.
+		if err := c.hub.cfg.Store.CreateSession(sid, agent.ID(), dev.ID, titleOf(m.Text)); err != nil {
+			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: storeErrorText(err)})
+			return
+		}
 	} else if sid == "" {
 		// Store-local session id (mock/REST agents).
 		sid, err = newSessionID()

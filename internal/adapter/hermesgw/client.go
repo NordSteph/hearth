@@ -441,6 +441,16 @@ func (s *Subscription) deliver(ev GatewayEvent) {
 		// deltas — a chat stream with lost text is worse than an error.
 		s.closedFlag = true
 		close(s.closed)
+		// Drain the buffer so a subsequent Next always reports
+		// errStreamClosed instead of racing stale deltas against the
+		// closed channel (Next's select would otherwise pick either).
+		for {
+			select {
+			case <-s.ch:
+			default:
+				return
+			}
+		}
 	}
 }
 
