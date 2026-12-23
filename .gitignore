@@ -11,3 +11,7 @@ bin/
 
 # local config / artifacts
 *.log
+
+# release artifacts (release.ps1)
+dist/
+VERSION

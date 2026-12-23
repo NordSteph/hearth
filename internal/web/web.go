@@ -59,9 +59,11 @@ type Server struct {
 	store    *store.Store
 	cfg      *config.Config
 
-	mu           sync.Mutex
-	holder       *heldCode
-	tunnelStatus func() TunnelStatus
+	mu                  sync.Mutex
+	holder              *heldCode
+	tunnelStatus        func() TunnelStatus
+	tunnelConsentHook   func()
+	autostartController func(enable bool) error
 }
 
 // TunnelStatus — состояние туннеля в статус-API (фаза 3). Status:
@@ -112,6 +114,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/pair-code/new", s.handleNewCode)
 	mux.HandleFunc("POST /api/devices/revoke", s.handleRevoke)
 	mux.HandleFunc("GET /api/server/state", s.handleState)
+	// Мастер первого запуска (фаза 5, §5.4): страница + state/consent/
+	// complete/autostart. После завершения мастер «закрыт» (410).
+	mux.HandleFunc("GET /wizard", s.handleWizardPage)
+	mux.HandleFunc("GET /api/wizard/state", s.handleWizardState)
+	mux.HandleFunc("POST /api/wizard/consent", s.handleWizardConsent)
+	mux.HandleFunc("POST /api/wizard/complete", s.handleWizardComplete)
+	mux.HandleFunc("POST /api/wizard/autostart", s.handleWizardAutostart)
 	return mux
 }
 
@@ -233,6 +242,10 @@ func qrHost(addr string) string {
 	}
 	return addr
 }
+
+// HostForQR — экспортированный вариант qrHost: демон использует его, чтобы
+// открыть мастер первого запуска в браузере на доступном хосте (фаза 5).
+func HostForQR(addr string) string { return qrHost(addr) }
 
 // --- QR ---------------------------------------------------------------------
 

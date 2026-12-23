@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hearth — мастер первого запуска</title>
+<style>
+  :root {
+    --bg: #0f1115; --card: #181b22; --border: #2a2f3a;
+    --fg: #e8eaf0; --muted: #9aa1b0; --accent: #4f8cff; --ok: #3ecf8e; --warn: #e8b34b;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+         font: 15px/1.5 system-ui, "Segoe UI", sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 22px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 28px; }
+  .step { background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+          padding: 18px 20px; margin-bottom: 16px; }
+  .step h2 { font-size: 16px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+  .step h2 .num { display: inline-flex; align-items: center; justify-content: center;
+          width: 24px; height: 24px; border-radius: 50%; background: var(--accent);
+          color: #fff; font-size: 13px; flex: none; }
+  .step.done h2 .num { background: var(--ok); }
+  .hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+  button { background: var(--accent); color: #fff; border: 0; border-radius: 8px;
+           padding: 9px 16px; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  button.secondary { background: transparent; border: 1px solid var(--border); color: var(--fg); }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px; }
+  .badge.ok { background: rgba(62,207,142,.15); color: var(--ok); }
+  .badge.off { background: rgba(154,161,176,.15); color: var(--muted); }
+  .agent { display: flex; align-items: center; justify-content: space-between;
+           padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .agent:last-child { border-bottom: 0; }
+  label.consent { display: flex; gap: 10px; align-items: flex-start; margin: 10px 0; cursor: pointer; }
+  .qr { text-align: center; margin: 12px 0; }
+  .qr img { width: 220px; height: 220px; border-radius: 8px; background: #fff; padding: 8px; }
+  .code { font-size: 30px; letter-spacing: 6px; text-align: center; font-weight: 700; margin: 8px 0; }
+  .url { text-align: center; color: var(--accent); word-break: break-all; font-size: 13px; }
+  .done-banner { background: rgba(62,207,142,.12); border: 1px solid var(--ok); color: var(--ok);
+         border-radius: 12px; padding: 14px 18px; margin-bottom: 16px; display: none; }
+  a { color: var(--accent); }
+  .err { color: #ff7a7a; font-size: 13px; margin-top: 6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Hearth — мастер первого запуска</h1>
+  <p class="sub">Четыре шага, чтобы подключить телефон к домашнему серверу.</p>
+  <div class="done-banner" id="doneBanner">Мастер уже пройден. Откройте <a href="/">сервер</a> или <a href="/app">приложение</a>.</div>
+
+  <!-- Шаг 1. Автозапуск -->
+  <section class="step" id="step1">
+    <h2><span class="num">1</span>Автозапуск</h2>
+    <p>Hearth должен запускаться вместе с Windows, чтобы сервер всегда был доступен.</p>
+    <button id="autostartBtn">Включить автозапуск</button>
+    <span id="autostartStatus" class="hint"></span>
+    <p class="hint" id="autostartHint" style="display:none">
+      Если кнопка недоступна — зарегистрируйте автозапуск командой: <code>hearthd.exe --install</code>
+    </p>
+  </section>
+
+  <!-- Шаг 2. Агенты -->
+  <section class="step" id="step2">
+    <h2><span class="num">2</span>Агенты</h2>
+    <p>Ищем агентов на этом компьютере…</p>
+    <div id="agentList"><span class="hint">Загрузка…</span></div>
+    <button class="secondary" id="refreshAgents" style="margin-top:10px">Обновить</button>
+    <p class="hint">Hearth и OpenClaw обнаруживаются автоматически. Вкл/выкл агентов — в конфигурации демона.</p>
+  </section>
+
+  <!-- Шаг 3. Туннель -->
+  <section class="step" id="step3">
+    <h2><span class="num">3</span>Туннель — как подключаться?</h2>
+    <p>Чтобы доступ был из любой точки мира без настройки роутера, используется облачный туннель Cloudflare.</p>
+    <label class="consent">
+      <input type="checkbox" id="consentCheck" checked>
+      <span>Подключиться через облачный туннель Cloudflare. Трафик проходит через серверы Cloudflare
+      и шифруется по TLS; порты роутера не открываются.</span>
+    </label>
+    <button id="consentBtn">Применить</button>
+    <span id="consentStatus" class="hint"></span>
+  </section>
+
+  <!-- Шаг 4. Телефон -->
+  <section class="step" id="step4">
+    <h2><span class="num">4</span>Телефон</h2>
+    <p>Отсканируйте QR-код камерой телефона — откроется приложение Hearth, код вводится вручную, если сканирование недоступно.</p>
+    <div class="qr" id="qrBox" style="display:none"><img id="qrImg" alt="QR-код сопряжения"></div>
+    <div class="code" id="codeBox">——</div>
+    <div class="url" id="urlBox"></div>
+    <p class="hint" id="codeHint"></p>
+    <button id="finishBtn" style="margin-top:10px">Завершить настройку</button>
+  </section>
+</main>
+
+<script>
+(function () {
+  var state = null;
+
+  function $(id) { return document.getElementById(id); }
+
+  function api(path, opts) {
+    return fetch(path, opts).then(function (r) {
+      return r.json().then(function (b) { return { status: r.status, body: b }; });
+    });
+  }
+
+  function postJSON(path, obj) {
+    return api(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(obj)
+    });
+  }
+
+  function renderAgents(agents) {
+    var box = $('agentList');
+    if (!agents || !agents.length) {
+      box.innerHTML = '<span class="hint">Агенты не найдены.</span>';
+      return;
+    }
+    box.innerHTML = '';
+    agents.forEach(function (a) {
+      var row = document.createElement('div');
+      row.className = 'agent';
+      var name = document.createElement('span');
+      name.textContent = a.name || a.id;
+      var badge = document.createElement('span');
+      if (a.status === 'online') {
+        badge.className = 'badge ok'; badge.textContent = '✓ онлайн';
+      } else {
+        badge.className = 'badge off'; badge.textContent = 'офлайн';
+      }
+      row.appendChild(name); row.appendChild(badge);
+      box.appendChild(row);
+    });
+  }
+
+  function renderState(s) {
+    state = s;
+    // Шаг 4: код, QR и адрес.
+    if (s.code) {
+      $('qrBox').style.display = '';
+      $('qrImg').src = s.qr_url;
+      $('codeBox').textContent = s.code;
+      $('codeHint').textContent = 'Код действует около 5 минут и одноразовый.';
+    } else {
+      $('codeHint').textContent = 'Код недействителен — обновите страницу или создайте новый на серверной странице.';
+    }
+    var tunnelURL = s.tunnel && s.tunnel.url;
+    $('urlBox').textContent = tunnelURL || s.local_url || '';
+    if (s.tunnel && s.tunnel.status === 'online') {
+      $('consentStatus').textContent = 'Туннель активен: ' + tunnelURL;
+    }
+    renderAgents(s.agents);
+  }
+
+  function load() {
+    api('/api/wizard/state').then(function (r) {
+      if (r.status === 410) {
+        $('doneBanner').style.display = '';
+        return;
+      }
+      if (r.status !== 200) return;
+      renderState(r.body);
+    });
+  }
+
+  $('autostartBtn').addEventListener('click', function () {
+    $('autostartBtn').disabled = true;
+    postJSON('/api/wizard/autostart', { enabled: true }).then(function (r) {
+      if (r.status === 200) {
+        $('autostartStatus').textContent = '✓ автозапуск включён';
+        $('step1').classList.add('done');
+      } else if (r.status === 501) {
+        $('autostartHint').style.display = '';
+        $('autostartStatus').textContent = '';
+        $('autostartBtn').disabled = false;
+      } else {
+        $('autostartStatus').textContent = r.body.error || 'Ошибка';
+        $('autostartBtn').disabled = false;
+      }
+    });
+  });
+
+  $('refreshAgents').addEventListener('click', load);
+
+  $('consentBtn').addEventListener('click', function () {
+    $('consentBtn').disabled = true;
+    postJSON('/api/wizard/consent', { consent: $('consentCheck').checked }).then(function (r) {
+      $('consentBtn').disabled = false;
+      if (r.status === 200) {
+        $('step3').classList.add('done');
+        $('consentStatus').textContent = r.body.tunnel && r.body.tunnel.url
+          ? 'Туннель запускается: ' + r.body.tunnel.url
+          : ($('consentCheck').checked ? 'Согласие сохранено, туннель запускается…' : 'Выбран локальный режим.');
+        setTimeout(load, 1500);
+      } else {
+        $('consentStatus').textContent = r.body.error || 'Ошибка';
+      }
+    });
+  });
+
+  $('finishBtn').addEventListener('click', function () {
+    $('finishBtn').disabled = true;
+    postJSON('/api/wizard/complete', {}).then(function (r) {
+      if (r.status === 200) {
+        $('doneBanner').style.display = '';
+        $('doneBanner').innerHTML = 'Готово! Сервер доступен: <a href="/">страница сервера</a> · <a href="/app">приложение</a>';
+      } else {
+        $('finishBtn').disabled = false;
+      }
+    });
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

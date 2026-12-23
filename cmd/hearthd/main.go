@@ -38,7 +38,7 @@ import (
 	"github.com/NordSteph/hearth/internal/adapter/hermes"
 	"github.com/NordSteph/hearth/internal/adapter/mock"
 	"github.com/NordSteph/hearth/internal/adapter/openclaw"
-	"github.com/NordSteph/hearth/internal/beacon"
+	"github.com/NordSteph/hearth/internal/autostart"
 	"github.com/NordSteph/hearth/internal/config"
 	"github.com/NordSteph/hearth/internal/discovery"
 	"github.com/NordSteph/hearth/internal/hub"
@@ -69,11 +69,20 @@ func main() {
 func run() error {
 	showVersion := flag.Bool("version", false, "print version and exit")
 	dataDir := flag.String("data-dir", "", "data directory (default %APPDATA%\\Hearth)")
+	doInstall := flag.Bool("install", false, "register autostart in the user session and exit")
+	doUninstall := flag.Bool("uninstall", false, "remove autostart from the user session and exit")
 	flag.Parse()
 
 	if *showVersion {
 		fmt.Println("hearth", version)
 		return nil
+	}
+
+	// --install/--uninstall register or remove the daemon for autostart in
+	// the user session (HKCU Run key, no admin rights) and exit without
+	// starting the daemon.
+	if *doInstall || *doUninstall {
+		return applyAutostart(*doInstall, *doUninstall)
 	}
 
 	if *dataDir != "" {
@@ -110,28 +119,18 @@ func run() error {
 		return err
 	}
 
-	// Фаза 3, задача 5: cloudflared quick-туннель (tunnel.enabled, по
-	// умолчанию выключен) + LAN-маяк «HEARTH1 <url>» (internal/beacon),
-	// анонсирующий публичный URL в локальной сети, и WS-уведомление
-	// tunnel.url для подключённых клиентов. Ошибка туннеля не роняет
-	// демон; состояние видно через GET /api/server/state (поле
-	// "tunnel"). stopTunnel и маяк гасятся при остановке.
-	var bcn *beacon.Beacon
-	if cfg.Tunnel.Enabled {
-		bcn = newBeacon(cfg)
-		bcnCtx, bcnCancel := context.WithCancel(context.Background())
-		go bcn.Start(bcnCtx)
-		defer bcnCancel()
-		defer bcn.Close()
-	}
-	tunnelStatus, stopTunnel := startTunnelWithHook(cfg, log.Printf, func(url string) {
-		if bcn != nil {
-			bcn.Announce(url)
-		}
-		h.BroadcastTunnelURL(url)
-	})
-	srv.SetTunnelStatus(tunnelStatus)
-	defer stopTunnel()
+	// Фаза 3, задача 5 + фаза 5 (§5.4): жизненным циклом туннеля управляет
+	// tunnelRuntime — старт при запуске (если туннель включён в конфиге) и в
+	// рантайме после согласия в мастере (шаг 3). LAN-маяк «HEARTH1 <url>»
+	// (internal/beacon) и WS-уведомление tunnel.url — внутри рантайма.
+	// Ошибка туннеля не роняет демон; состояние видно через
+	// GET /api/server/state (поле "tunnel").
+	rt := newTunnelRuntime(cfg, log.Printf, h.BroadcastTunnelURL)
+	rt.EnsureStarted()
+	srv.SetTunnelStatus(rt.Status)
+	srv.SetTunnelConsentHook(rt.EnsureStarted)
+	srv.SetAutostartController(autostartController)
+	defer rt.Stop()
 
 	httpSrv := &http.Server{
 		Addr:    cfg.ListenAddr,
@@ -149,6 +148,14 @@ func run() error {
 		}
 	}()
 
+	// Фаза 5, §5.4: первый запуск — автоматически открыть мастер в браузере.
+	// Ждём, пока порт начнёт принимать соединения, чтобы не открыть страницу
+	// раньше демона.
+	go func() {
+		waitForListen(cfg.ListenAddr, 3*time.Second)
+		maybeOpenWizard(cfg)
+	}()
+
 	select {
 	case err := <-errCh:
 		return err
@@ -162,6 +169,48 @@ func run() error {
 		// store.Close() runs via defer; exit 0 (controller ruling, Task 7).
 		return nil
 	}
+}
+
+// applyAutostart handles --install/--uninstall: it registers or removes the
+// hearthd executable for autostart in the user session (HKCU Run key, no
+// admin rights) and returns without starting the daemon.
+func applyAutostart(doInstall, doUninstall bool) error {
+	if doInstall && doUninstall {
+		return errors.New("--install and --uninstall are mutually exclusive")
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable path: %w", err)
+	}
+	mgr := autostart.NewManager(autostart.NewRegBackend())
+	if doInstall {
+		if err := mgr.Install(exePath); err != nil {
+			return fmt.Errorf("autostart install: %w", err)
+		}
+		fmt.Printf("autostart registered: %s\n", exePath)
+		return nil
+	}
+	if err := mgr.Uninstall(); err != nil {
+		return fmt.Errorf("autostart uninstall: %w", err)
+	}
+	fmt.Println("autostart removed")
+	return nil
+}
+
+// autostartController — управление автозапуском из мастера первого запуска
+// (фаза 5, §5.4 шаг 1): регистрирует или снимает исполняемый файл демона
+// в HKCU Run (без прав администратора). Вызывается через
+// POST /api/wizard/autostart.
+func autostartController(enable bool) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable path: %w", err)
+	}
+	mgr := autostart.NewManager(autostart.NewRegBackend())
+	if enable {
+		return mgr.Install(exePath)
+	}
+	return mgr.Uninstall()
 }
 
 // buildAdapters constructs every adapter from the structured config and
