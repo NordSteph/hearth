@@ -41,8 +41,9 @@ func waitForListen(addr string, d time.Duration) bool {
 }
 
 // maybeOpenWizard автоматически открывает в браузере мастер первого запуска
-// (фаза 5, §5.4), если мастер ещё не пройден. Повреждённый wizard.json —
-// fail-open: логируем и открываем мастер заново.
+// (фаза 5, §5.4), если мастер ещё не пройден. Мастер живёт на админском
+// листенере (Hearth v1, этап 2, ТЗ «Безопасность»), а не на публичном.
+// Повреждённый wizard.json — fail-open: логируем и открываем мастер заново.
 func maybeOpenWizard(cfg *config.Config) {
 	st, err := wizard.Load(cfg.DataDir)
 	if err != nil {
@@ -50,7 +51,11 @@ func maybeOpenWizard(cfg *config.Config) {
 	} else if st.Completed {
 		return
 	}
-	u := "http://" + web.HostForQR(cfg.ListenAddr) + "/wizard"
+	adminAddr := cfg.AdminListenAddr
+	if adminAddr == "" {
+		adminAddr = config.DefaultAdminListenAddr
+	}
+	u := "http://" + web.HostForQR(adminAddr) + "/wizard"
 	if err := openBrowser(u); err != nil {
 		log.Printf("wizard: не удалось открыть браузер: %v — откройте %s вручную", err, u)
 	}

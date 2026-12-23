@@ -27,18 +27,21 @@ import (
 	"github.com/NordSteph/hearth/internal/store"
 )
 
-// testEnv bundles a web.Server under test with its dependencies and a live
-// HTTP endpoint.
+// testEnv bundles a web.Server under test with its dependencies and live
+// HTTP endpoints: публичный листенер (srv — уходит в туннель: /healthz,
+// /ws, /app/*) и админский (adminSrv — в бою привязан к 127.0.0.1:
+// админка, мастер, код, QR; Hearth v1, этап 2, ТЗ «Безопасность»).
 type testEnv struct {
-	srv    *httptest.Server
-	web    *Server
-	store  *store.Store
-	dbPath string
-	pair   *pairing.Service
-	owner  pairing.Device
-	token  string
-	// publicAddr — host:port тестового сервера; для Origin-проверки WS
-	// (Hearth v1, этап 2).
+	srv      *httptest.Server
+	adminSrv *httptest.Server
+	web      *Server
+	store    *store.Store
+	dbPath   string
+	pair     *pairing.Service
+	owner    pairing.Device
+	token    string
+	// publicAddr — host:port публичного тестового сервера; для Origin-
+	// проверки WS (Hearth v1, этап 2).
 	publicAddr string
 }
 
@@ -57,10 +60,10 @@ func newTestEnv(t *testing.T) *testEnv {
 	// Отложенный handler: порт httptest известен только после запуска,
 	// а хабу нужен PublicAddr для Origin-проверки (Hearth v1, этап 2).
 	var mu sync.Mutex
-	var handler http.Handler
+	var publicHandler http.Handler
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		h := handler
+		h := publicHandler
 		mu.Unlock()
 		if h == nil {
 			http.Error(w, "starting", http.StatusServiceUnavailable)
@@ -74,9 +77,11 @@ func newTestEnv(t *testing.T) *testEnv {
 	cfg := &config.Config{ListenAddr: "127.0.0.1:8787", DataDir: t.TempDir()}
 	w := New(h, ps, reg, st, cfg)
 	mu.Lock()
-	handler = w.Handler()
+	publicHandler = w.PublicHandler()
 	mu.Unlock()
-	env := &testEnv{srv: srv, web: w, store: st, dbPath: dbPath, pair: ps, publicAddr: publicAddr}
+	adminSrv := httptest.NewServer(w.AdminHandler())
+	t.Cleanup(adminSrv.Close)
+	env := &testEnv{srv: srv, adminSrv: adminSrv, web: w, store: st, dbPath: dbPath, pair: ps, publicAddr: publicAddr}
 	env.owner, env.token = pairOwner(t, env)
 	return env
 }
@@ -110,8 +115,26 @@ func pairDevice(t *testing.T, env *testEnv) (string, pairing.Device) {
 	return token, dev
 }
 
-// get performs a plain HTTP GET against the test server and reads the body.
+// get выполняет чистый HTTP GET к админскому листенеру (в бою привязан к
+// 127.0.0.1: админка, мастер, код, QR — Hearth v1, этап 2, ТЗ
+// «Безопасность») и читает тело.
 func get(t *testing.T, env *testEnv, path string) (*http.Response, string) {
+	t.Helper()
+	resp, err := http.Get(env.adminSrv.URL + path)
+	if err != nil {
+		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	return resp, string(body)
+}
+
+// getPublic выполняет чистый HTTP GET к публичному листенеру (уходит в
+// туннель: healthz и PWA) и читает тело.
+func getPublic(t *testing.T, env *testEnv, path string) (*http.Response, string) {
 	t.Helper()
 	resp, err := http.Get(env.srv.URL + path)
 	if err != nil {
@@ -125,7 +148,8 @@ func get(t *testing.T, env *testEnv, path string) (*http.Response, string) {
 	return resp, string(body)
 }
 
-// postJSON POSTs v as JSON to path with an optional Bearer token.
+// postJSON POSTs v as JSON to path with an optional Bearer token — к
+// админскому листенеру.
 func postJSON(t *testing.T, env *testEnv, path string, v any, token string) *http.Response {
 	t.Helper()
 	var r io.Reader
@@ -136,7 +160,7 @@ func postJSON(t *testing.T, env *testEnv, path string, v any, token string) *htt
 		}
 		r = strings.NewReader(string(b))
 	}
-	req, err := http.NewRequest(http.MethodPost, env.srv.URL+path, r)
+	req, err := http.NewRequest(http.MethodPost, env.adminSrv.URL+path, r)
 	if err != nil {
 		t.Fatalf("NewRequest: %v", err)
 	}
@@ -157,7 +181,7 @@ func qrPNG(content string) ([]byte, error) {
 
 func TestHealthz(t *testing.T) {
 	env := newTestEnv(t)
-	resp, body := get(t, env, "/healthz")
+	resp, body := getPublic(t, env, "/healthz")
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
@@ -439,7 +463,7 @@ func TestAPIRevoke(t *testing.T) {
 func TestAPIServerState(t *testing.T) {
 	env := newTestEnv(t)
 	// Without a token -> 401.
-	resp, err := http.Get(env.srv.URL + "/api/server/state")
+	resp, err := http.Get(env.adminSrv.URL + "/api/server/state")
 	if err != nil {
 		t.Fatalf("GET: %v", err)
 	}
@@ -449,7 +473,7 @@ func TestAPIServerState(t *testing.T) {
 	}
 	// Device token -> 403 (owner only).
 	devToken, _ := pairDevice(t, env)
-	req, _ := http.NewRequest(http.MethodGet, env.srv.URL+"/api/server/state", nil)
+	req, _ := http.NewRequest(http.MethodGet, env.adminSrv.URL+"/api/server/state", nil)
 	req.Header.Set("Authorization", "Bearer "+devToken)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -460,7 +484,7 @@ func TestAPIServerState(t *testing.T) {
 		t.Fatalf("device token: status = %d, want 403", resp.StatusCode)
 	}
 	// Owner token -> agents and devices.
-	req, _ = http.NewRequest(http.MethodGet, env.srv.URL+"/api/server/state", nil)
+	req, _ = http.NewRequest(http.MethodGet, env.adminSrv.URL+"/api/server/state", nil)
 	req.Header.Set("Authorization", "Bearer "+env.token)
 	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
@@ -551,7 +575,7 @@ func TestHolderNotPersistedAcrossRestart(t *testing.T) {
 	// code was never registered in any holder here, and even if it had been
 	// in the previous instance, the new one must not know it.
 	w2 := New(hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st}), ps, reg, st, cfg)
-	srv2 := httptest.NewServer(w2.Handler())
+	srv2 := httptest.NewServer(w2.AdminHandler())
 	defer srv2.Close()
 	qrPath := "/qr.png?code=" + code
 	resp, err := http.Get(srv2.URL + qrPath)

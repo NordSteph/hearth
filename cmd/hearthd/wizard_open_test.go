@@ -26,13 +26,15 @@ func stubOpenBrowser(t *testing.T) *[]string {
 }
 
 func TestMaybeOpenWizardOpensWhenIncomplete(t *testing.T) {
-	cfg := &config.Config{DataDir: t.TempDir(), ListenAddr: "0.0.0.0:8787"}
+	cfg := &config.Config{DataDir: t.TempDir(), ListenAddr: "0.0.0.0:8787", AdminListenAddr: "127.0.0.1:8788"}
 	opened := stubOpenBrowser(t)
 	maybeOpenWizard(cfg)
 	if len(*opened) != 1 {
 		t.Fatalf("opened = %v, want 1 URL", *opened)
 	}
-	if !strings.Contains((*opened)[0], "127.0.0.1:8787") || !strings.HasSuffix((*opened)[0], "/wizard") {
+	// Мастер открывается на админском порту (Hearth v1, этап 2), а не на
+	// публичном wildcard-порту.
+	if !strings.Contains((*opened)[0], "127.0.0.1:8788") || !strings.HasSuffix((*opened)[0], "/wizard") {
 		t.Fatalf("unexpected wizard URL: %s", (*opened)[0])
 	}
 }
@@ -42,7 +44,7 @@ func TestMaybeOpenWizardSkipsWhenCompleted(t *testing.T) {
 	if err := (wizard.State{Completed: true}).Save(dir); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{DataDir: dir, ListenAddr: "127.0.0.1:8787"}
+	cfg := &config.Config{DataDir: dir, ListenAddr: "127.0.0.1:8787", AdminListenAddr: "127.0.0.1:8788"}
 	opened := stubOpenBrowser(t)
 	maybeOpenWizard(cfg)
 	if len(*opened) != 0 {
@@ -55,7 +57,7 @@ func TestMaybeOpenWizardOpensOnCorruptState(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, wizard.FileName), []byte("{{{"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	cfg := &config.Config{DataDir: dir, ListenAddr: "127.0.0.1:8787"}
+	cfg := &config.Config{DataDir: dir, ListenAddr: "127.0.0.1:8787", AdminListenAddr: "127.0.0.1:8788"}
 	opened := stubOpenBrowser(t)
 	maybeOpenWizard(cfg)
 	if len(*opened) != 1 {

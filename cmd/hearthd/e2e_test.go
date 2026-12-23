@@ -128,10 +128,10 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 	// Отложенный handler: порт hs известен только после запуска, а хабу
 	// нужен PublicAddr для Origin-проверки (Hearth v1, этап 2).
 	var mu sync.Mutex
-	var handler http.Handler
+	var publicHandler http.Handler
 	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		hh := handler
+		hh := publicHandler
 		mu.Unlock()
 		if hh == nil {
 			http.Error(w, "starting", http.StatusServiceUnavailable)
@@ -151,8 +151,13 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 	}
 	srv := web.New(h, ps, reg, st, cfg)
 	mu.Lock()
-	handler = srv.Handler()
+	publicHandler = srv.PublicHandler()
 	mu.Unlock()
+	// Админский листенер — отдельно от публичного (Hearth v1, этап 2,
+	// ТЗ «Безопасность»): /api/server/state и прочие админские маршруты
+	// живут здесь.
+	adminHS := httptest.NewServer(srv.AdminHandler())
+	defer adminHS.Close()
 
 	// UDP-слушатель на loopback — принимает LAN-маяки. Привязан до
 	// запуска туннеля, поэтому первый маяк не теряется.
@@ -216,11 +221,11 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 	// 2. Первый URL: тест «находит» его cloudflared — статус-API должен
 	// показать online с этим адресом.
 	launcher.urls <- url1
-	waitAPIURL(t, hs, token, "https://"+url1)
+	waitAPIURL(t, adminHS, token, "https://"+url1)
 
 	// 3. Смена URL: статус-API показывает новый адрес.
 	launcher.urls <- url2
-	waitAPIURL(t, hs, token, "https://"+url2)
+	waitAPIURL(t, adminHS, token, "https://"+url2)
 
 	// 4. WS-клиент получает оба tunnel.url: первый и сменённый.
 	seen := map[string]bool{}

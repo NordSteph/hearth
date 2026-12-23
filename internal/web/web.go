@@ -100,22 +100,36 @@ func New(h *hub.Hub, ps *pairing.Service, reg *adapter.Registry, st *store.Store
 	return &Server{hub: h, pair: ps, registry: reg, store: st, cfg: cfg}
 }
 
-// Handler собирает маршруты. Метод-ограничения ServeMux дают 405 на чужой
-// метод и 404 на неизвестный путь автоматически.
-func (s *Server) Handler() http.Handler {
+// PublicHandler собирает маршруты публичного листенера — того, что уходит
+// в туннель: healthz, WebSocket-хаб и PWA-клиент. Админки, мастера, кода
+// сопряжения и QR здесь НЕТ (Hearth v1, этап 2, ТЗ «Безопасность»): они
+// перенесены на отдельный админский листенер, привязанный к 127.0.0.1 —
+// см. AdminHandler. Проверка IP-адреса тут не помогает: запросы через
+// туннель тоже приходят с 127.0.0.1, поэтому разделение сделано портами.
+// Метод-ограничения ServeMux дают 405 на чужой метод и 404 на неизвестный
+// путь автоматически.
+func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.HandleFunc("GET /{$}", s.handlePage)
 	mux.Handle("/ws", s.hub.Handler())
-	mux.HandleFunc("GET /qr.png", s.handleQR)
 	// PWA-клиент (фаза 4): оболочка на /app/*; /app без слэша — тоже страница.
 	mux.HandleFunc("GET /app/", s.handlePWA)
 	mux.HandleFunc("GET /app", s.handlePWA)
+	return mux
+}
+
+// AdminHandler собирает маршруты админского листенера — он привязан к
+// 127.0.0.1 и в туннель не включается (Hearth v1, этап 2, ТЗ
+// «Безопасность»): админка (страница сервера), QR, код и отзыв устройств,
+// API состояния и мастер первого запуска (фаза 5, §5.4: страница +
+// state/consent/complete/autostart; после завершения мастер «закрыт», 410).
+func (s *Server) AdminHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{$}", s.handlePage)
+	mux.HandleFunc("GET /qr.png", s.handleQR)
 	mux.HandleFunc("POST /api/pair-code/new", s.handleNewCode)
 	mux.HandleFunc("POST /api/devices/revoke", s.handleRevoke)
 	mux.HandleFunc("GET /api/server/state", s.handleState)
-	// Мастер первого запуска (фаза 5, §5.4): страница + state/consent/
-	// complete/autostart. После завершения мастер «закрыт» (410).
 	mux.HandleFunc("GET /wizard", s.handleWizardPage)
 	mux.HandleFunc("GET /api/wizard/state", s.handleWizardState)
 	mux.HandleFunc("POST /api/wizard/consent", s.handleWizardConsent)
