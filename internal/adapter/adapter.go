@@ -47,3 +47,29 @@ type Agent interface {
 	Chat(ctx context.Context, req ChatRequest) (Stream, error)
 	Sessions(ctx context.Context) ([]SessionInfo, error)
 }
+
+// Message is one transcript entry for agents that keep the conversation
+// history on their own side (Hearth v1, stage 3). CreatedAt may be the
+// zero time when the agent does not provide a timestamp.
+type Message struct {
+	Role      string
+	Text      string
+	CreatedAt time.Time
+}
+
+// SessionCreator is implemented by agents that mint their own session ids.
+// The hub then stores under the agent-issued id as well, because Hearth v1
+// allows only identifiers issued by the agent itself.
+type SessionCreator interface {
+	// CreateSession asks the agent to start a new session and returns the
+	// agent-issued session id. title may be empty.
+	CreateSession(ctx context.Context, title string) (string, error)
+}
+
+// HistoryAgent is implemented by agents whose transcript lives on the
+// agent side (Hearth v1, stage 3: the history source is the agent, not the
+// Hearth store). History returns messages oldest first; limit <= 0 means
+// all messages, limit > 0 the most recent ones.
+type HistoryAgent interface {
+	History(ctx context.Context, sessionID string, limit int) ([]Message, error)
+}
