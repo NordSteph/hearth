@@ -41,6 +41,15 @@ const (
 	errUnauthorized = "unauthorized"
 	// errAgentNotFound is the frozen error text for an unknown agent.
 	errAgentNotFound = "агент не найден"
+	// maxPairAttempts — число неудачных pair-попыток на соединение
+	// (Hearth v1, этап 2, ТЗ «Безопасность»: число попыток ограничено).
+	// После исчерпания соединение закрывается.
+	maxPairAttempts = 5
+	// closeGrace даёт writePump доставить последний pair.err до закрытия
+	// соединения после исчерпания попыток.
+	closeGrace = 150 * time.Millisecond
+	// errPairLimit — ответ на pair-попытку после исчерпания лимита.
+	errPairLimit = "превышено число попыток"
 )
 
 // HubConfig bundles the hub dependencies.
@@ -120,6 +129,10 @@ type client struct {
 	mu     sync.Mutex
 	authed bool
 	device pairing.Device
+
+	// pairAttempts — число неудачных pair-попыток; принадлежит горутине
+	// чтения (handle вызывается из readPump), гонки нет.
+	pairAttempts int
 }
 
 // close tears the connection down exactly once: cancels the per-connection
@@ -259,9 +272,20 @@ func (c *client) handle(ctx context.Context, data []byte) {
 // connection is NOT authenticated by pairing (the client must auth
 // separately). Tokens are never logged.
 func (c *client) handlePair(m envelope) {
+	// Hearth v1, этап 2: лимит попыток исчерпан — ответ и (ниже) закрытие.
+	if c.pairAttempts >= maxPairAttempts {
+		c.sendJSON(pairErrMsg{Type: msgPairErr, Error: errPairLimit})
+		return
+	}
 	token, dev, err := c.hub.cfg.Pair.Pair(m.Code, m.DeviceName)
 	if err != nil {
+		c.pairAttempts++
 		c.sendJSON(pairErrMsg{Type: msgPairErr, Error: pairErrorText(err)})
+		if c.pairAttempts >= maxPairAttempts {
+			// Перебор кода с этого соединения остановлен: закрываем
+			// соединение после доставки последней ошибки (closeGrace).
+			time.AfterFunc(closeGrace, c.close)
+		}
 		return
 	}
 	c.sendJSON(pairOKMsg{
