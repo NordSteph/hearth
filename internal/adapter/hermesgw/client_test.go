@@ -354,8 +354,22 @@ func TestClientOverflowClosesSubscription(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sub.Close()
-	// Do not consume: the flood must fill the buffer and overflow.
-	time.Sleep(500 * time.Millisecond)
+	// Wait for the pump to deliver the entire flood (overflow happens
+	// when the 513th event arrives and the buffer is full).
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		sub.mu.Lock()
+		closed := sub.closedFlag
+		sub.mu.Unlock()
+		if closed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("overflow never happened: subscription not closed after 5s")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Now Next must return errStreamClosed.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if _, err := sub.Next(ctx); err == nil {

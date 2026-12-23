@@ -35,7 +35,7 @@ import (
 	"time"
 
 	"github.com/NordSteph/hearth/internal/adapter"
-	"github.com/NordSteph/hearth/internal/adapter/hermes"
+	"github.com/NordSteph/hearth/internal/adapter/hermesgw"
 	"github.com/NordSteph/hearth/internal/adapter/mock"
 	"github.com/NordSteph/hearth/internal/adapter/openclaw"
 	"github.com/NordSteph/hearth/internal/autostart"
@@ -250,11 +250,10 @@ func buildAdapters(cfg *config.Config, reg *adapter.Registry) {
 			reg.Register(mock.New())
 			log.Printf("hearthd: adapter %q registered (mock)", adapterName(e))
 		case config.AdapterTypeHermes:
-			a, err := hermes.New(hermes.Config{
-				BaseURL:   e.BaseURL,
-				APIKeyEnv: e.APIKeyEnv,
-				AgentID:   "hermes",
-				AgentName: adapterName(e),
+			a, err := hermesgw.New(hermesgw.Config{
+				AttachCommand: e.AttachCommand,
+				AgentID:       "hermes",
+				AgentName:     adapterName(e),
 			})
 			if err != nil {
 				// Явная ветка «не роняем демон»: ошибка конструирования
@@ -263,7 +262,7 @@ func buildAdapters(cfg *config.Config, reg *adapter.Registry) {
 				continue
 			}
 			reg.Register(a)
-			log.Printf("hearthd: adapter %q registered (hermes at %s)", adapterName(e), e.BaseURL)
+			log.Printf("hearthd: adapter %q registered (hermesgw)", adapterName(e))
 		case config.AdapterTypeOpenClaw:
 			// Токен читается из ENV по имени из конфига; пустое значение
 			// допустимо (device-only режим). Значение не логируется.

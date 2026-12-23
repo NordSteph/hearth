@@ -57,11 +57,12 @@ const (
 // All fields are optional except Type; empty fields get per-type defaults
 // in Load (base_url, *_env) or stay empty (name).
 type AdapterEntry struct {
-	Type      string `json:"type"`
-	Name      string `json:"name,omitempty"`
-	BaseURL   string `json:"base_url,omitempty"`
-	APIKeyEnv string `json:"api_key_env,omitempty"` // hermes: ENV name with Bearer token
-	TokenEnv  string `json:"token_env,omitempty"`   // openclaw: ENV name with gateway token
+	Type          string `json:"type"`
+	Name          string `json:"name,omitempty"`
+	BaseURL       string `json:"base_url,omitempty"`
+	APIKeyEnv     string `json:"api_key_env,omitempty"`  // hermes: ENV name with Bearer token
+	TokenEnv      string `json:"token_env,omitempty"`    // openclaw: ENV name with gateway token
+	AttachCommand string `json:"attach_command,omitempty"` // hermesgw: path to hermes CLI for gateway attach
 }
 
 // TunnelConfig is the phase-3 "tunnel" section: a cloudflared quick tunnel
