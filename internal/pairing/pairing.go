@@ -38,8 +38,9 @@ const (
 	// codeAlphabet excludes ambiguous characters (I, L, O, 0, 1).
 	codeAlphabet = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 	codeLength   = 8
-	// codeTTL is how long a pair code stays valid.
-	codeTTL = 10 * time.Minute
+	// codeTTL is how long a pair code stays valid. Hearth v1 этап 2 (ТЗ
+	// «Безопасность»): не более 5 минут.
+	codeTTL = 5 * time.Minute
 )
 
 // Service pairs devices against a store.

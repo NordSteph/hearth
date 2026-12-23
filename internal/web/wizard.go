@@ -81,10 +81,17 @@ func (s *Server) handleWizardState(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	// Админка (и сам мастер) живут на админском листенере (Hearth v1,
+	// этап 2); если адрес не задан (конфигурация, собранная вручную),
+	// показываем публичный.
+	localAddr := s.cfg.AdminListenAddr
+	if localAddr == "" {
+		localAddr = s.cfg.ListenAddr
+	}
 	reg := map[string]any{
 		"completed":      st.Completed,
 		"tunnel_consent": st.TunnelConsent,
-		"local_url":      "http://" + qrHost(s.cfg.ListenAddr),
+		"local_url":      "http://" + qrHost(localAddr),
 		"agents":         s.agentViews(r),
 		"tunnel":         s.currentTunnelStatus(),
 	}

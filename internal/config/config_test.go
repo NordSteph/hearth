@@ -121,3 +121,89 @@ func TestTunnelBeaconPortOutOfRange(t *testing.T) {
 		t.Fatal("Load() with beacon_port 70000: want error, got nil")
 	}
 }
+
+// --- admin_listen_addr (Hearth v1, этап 2, ТЗ «Безопасность») ---------------
+//
+// Админка, мастер, код и QR живут на отдельном листенере, привязанном к
+// 127.0.0.1, и в туннель не попадают. Конфиг обязан: отдавать значение по
+// умолчанию, сохранять его при round-trip и отклонять небезопасные формы.
+
+func TestAdminListenAddr_Default(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "hearth-data")
+	overrideDataDir(t, dir)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.AdminListenAddr != "127.0.0.1:8788" {
+		t.Errorf("AdminListenAddr = %q, want %q", cfg.AdminListenAddr, "127.0.0.1:8788")
+	}
+}
+
+func TestAdminListenAddr_RoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	overrideDataDir(t, dir)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	cfg.AdminListenAddr = "127.0.0.1:9001"
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save() error = %v", err)
+	}
+	cfg2, err := Load()
+	if err != nil {
+		t.Fatalf("Load() after Save error = %v", err)
+	}
+	if cfg2.AdminListenAddr != "127.0.0.1:9001" {
+		t.Errorf("AdminListenAddr after round trip = %q, want %q", cfg2.AdminListenAddr, "127.0.0.1:9001")
+	}
+}
+
+func TestAdminListenAddr_RejectsNonLoopback(t *testing.T) {
+	cases := []string{"0.0.0.0:8788", ":8788", "192.168.1.10:8788", "[::]:8788"}
+	for _, addr := range cases {
+		dir := t.TempDir()
+		overrideDataDir(t, dir)
+		body := `{"listen_addr":"127.0.0.1:8787","admin_listen_addr":"` + addr + `","adapters":["mock"]}`
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(); err == nil {
+			t.Errorf("Load() with admin_listen_addr %q: want error (не loopback), got nil", addr)
+		}
+	}
+}
+
+func TestAdminListenAddr_RejectsSamePortAsPublic(t *testing.T) {
+	dir := t.TempDir()
+	overrideDataDir(t, dir)
+	body := `{"listen_addr":"127.0.0.1:8787","admin_listen_addr":"127.0.0.1:8787","adapters":["mock"]}`
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(); err == nil {
+		t.Error("Load() with admin_listen_addr equal to listen_addr: want error, got nil")
+	}
+}
+
+func TestAdminListenAddr_LoopbackFormsAccepted(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:8788", "localhost:8788", "[::1]:8788"} {
+		dir := t.TempDir()
+		overrideDataDir(t, dir)
+		body := `{"listen_addr":"127.0.0.1:8787","admin_listen_addr":"` + addr + `","adapters":["mock"]}`
+		if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := Load()
+		if err != nil {
+			t.Errorf("Load() with admin_listen_addr %q: unexpected error %v", addr, err)
+			continue
+		}
+		if cfg.AdminListenAddr != addr {
+			t.Errorf("AdminListenAddr = %q, want %q", cfg.AdminListenAddr, addr)
+		}
+	}
+}

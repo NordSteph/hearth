@@ -29,6 +29,11 @@ const (
 	// defaultBeaconPort is the UDP port of the LAN beacon ("HEARTH1 <url>");
 	// mirrors beacon.DefaultPort (phase-3 task 4).
 	defaultBeaconPort = 51821
+	// DefaultAdminListenAddr — адрес админского листенера по умолчанию
+	// (Hearth v1, этап 2, ТЗ «Безопасность»): админка, мастер, код и QR
+	// вынесены на отдельный порт, привязанный к 127.0.0.1, в туннель не
+	// попадают.
+	DefaultAdminListenAddr = "127.0.0.1:8788"
 )
 
 // Adapter type names understood by the daemon.
@@ -56,7 +61,7 @@ type AdapterEntry struct {
 	Name      string `json:"name,omitempty"`
 	BaseURL   string `json:"base_url,omitempty"`
 	APIKeyEnv string `json:"api_key_env,omitempty"` // hermes: ENV name with Bearer token
-	TokenEnv  string `json:"token_env,omitempty"`  // openclaw: ENV name with gateway token
+	TokenEnv  string `json:"token_env,omitempty"`   // openclaw: ENV name with gateway token
 }
 
 // TunnelConfig is the phase-3 "tunnel" section: a cloudflared quick tunnel
@@ -80,7 +85,12 @@ type TunnelConfig struct {
 // Config is the on-disk hearthd configuration.
 type Config struct {
 	ListenAddr string `json:"listen_addr"`
-	DataDir    string `json:"data_dir"`
+	// AdminListenAddr — отдельный листенер для админки, мастера первого
+	// запуска, кода сопряжения и QR (Hearth v1, этап 2, ТЗ
+	// «Безопасность»). Обязан быть привязан к 127.0.0.1 и не может
+	// совпадать по порту с публичным ListenAddr; в туннель не попадает.
+	AdminListenAddr string `json:"admin_listen_addr"`
+	DataDir         string `json:"data_dir"`
 	// Adapters is the phase-1 legacy view: adapter type names. It is kept
 	// in sync with Agents by Load/Save so phase-1 consumers and tests keep
 	// working; new code should read Agents.
@@ -96,10 +106,11 @@ type Config struct {
 // the document (top level or inside adapter entries).
 func (c *Config) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		ListenAddr string          `json:"listen_addr"`
-		DataDir    string          `json:"data_dir"`
-		Adapters   json.RawMessage `json:"adapters"`
-		Tunnel     json.RawMessage `json:"tunnel"`
+		ListenAddr      string          `json:"listen_addr"`
+		AdminListenAddr string          `json:"admin_listen_addr"`
+		DataDir         string          `json:"data_dir"`
+		Adapters        json.RawMessage `json:"adapters"`
+		Tunnel          json.RawMessage `json:"tunnel"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -108,6 +119,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	c.ListenAddr = raw.ListenAddr
+	c.AdminListenAddr = raw.AdminListenAddr
 	c.DataDir = raw.DataDir
 
 	entries, err := parseAdapters(raw.Adapters)
@@ -140,15 +152,17 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		agents = []AdapterEntry{{Type: AdapterTypeMock}}
 	}
 	out := struct {
-		ListenAddr string         `json:"listen_addr"`
-		DataDir    string         `json:"data_dir"`
-		Adapters   []AdapterEntry `json:"adapters"`
-		Tunnel     TunnelConfig   `json:"tunnel"`
+		ListenAddr      string         `json:"listen_addr"`
+		AdminListenAddr string         `json:"admin_listen_addr"`
+		DataDir         string         `json:"data_dir"`
+		Adapters        []AdapterEntry `json:"adapters"`
+		Tunnel          TunnelConfig   `json:"tunnel"`
 	}{
-		ListenAddr: c.ListenAddr,
-		DataDir:    c.DataDir,
-		Adapters:   agents,
-		Tunnel:     c.Tunnel,
+		ListenAddr:      c.ListenAddr,
+		AdminListenAddr: c.AdminListenAddr,
+		DataDir:         c.DataDir,
+		Adapters:        agents,
+		Tunnel:          c.Tunnel,
 	}
 	return json.MarshalIndent(out, "", "  ")
 }
@@ -318,10 +332,11 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		ListenAddr: defaultListenAddr,
-		DataDir:    dir,
-		Adapters:   []string{AdapterTypeMock},
-		Agents:     []AdapterEntry{{Type: AdapterTypeMock}},
+		ListenAddr:      defaultListenAddr,
+		AdminListenAddr: DefaultAdminListenAddr,
+		DataDir:         dir,
+		Adapters:        []string{AdapterTypeMock},
+		Agents:          []AdapterEntry{{Type: AdapterTypeMock}},
 	}
 
 	path := filepath.Join(dir, configFileName)
@@ -385,6 +400,30 @@ func (c *Config) applyDefaults() error {
 		}
 	}
 	c.Adapters = adapterTypeNames(c.Agents)
+
+	// admin_listen_addr (Hearth v1, этап 2, ТЗ «Безопасность»): админка,
+	// мастер, код и QR — отдельный листенер на 127.0.0.1, в туннель не
+	// попадает. Пустое значение — дефолт; не-loopback хост и повтор публичного
+	// порта — ошибка (иначе админка утекла бы наружу).
+	if c.AdminListenAddr == "" {
+		c.AdminListenAddr = DefaultAdminListenAddr
+	}
+	adminHost, adminPortStr, err := net.SplitHostPort(c.AdminListenAddr)
+	if err != nil {
+		return fmt.Errorf("admin_listen_addr %q: %w", c.AdminListenAddr, err)
+	}
+	switch adminHost {
+	case "127.0.0.1", "localhost", "::1":
+	default:
+		return fmt.Errorf("admin_listen_addr должен быть привязан к 127.0.0.1 (получен хост %q)", adminHost)
+	}
+	adminPort, err := strconv.Atoi(adminPortStr)
+	if err != nil || adminPort < 1 || adminPort > 65535 {
+		return fmt.Errorf("admin_listen_addr: некорректный порт %q", adminPortStr)
+	}
+	if pubPort, err := ListenPort(c.ListenAddr); err == nil && adminPort == pubPort {
+		return fmt.Errorf("admin_listen_addr не может повторять публичный порт %d", adminPort)
+	}
 
 	// tunnel.local_port defaults to the daemon's listen port; the range is
 	// validated even when the tunnel stays disabled so a bad config fails

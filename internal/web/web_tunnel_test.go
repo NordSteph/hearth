@@ -10,7 +10,7 @@ import (
 // токеном и возвращает код ответа и decoded-тело.
 func getStateWithToken(t *testing.T, env *testEnv, token string) (int, map[string]any) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, env.srv.URL+"/api/server/state", nil)
+	req, err := http.NewRequest(http.MethodGet, env.adminSrv.URL+"/api/server/state", nil)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
 	}

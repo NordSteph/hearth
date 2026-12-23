@@ -108,7 +108,7 @@ func run() error {
 	buildAdapters(cfg, reg)
 	startDiscovery(cfg)
 
-	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st})
+	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st, PublicAddr: cfg.ListenAddr})
 	srv := web.New(h, ps, reg, st, cfg)
 
 	// First launch: with an empty device list, create an owner pair code
@@ -132,27 +132,45 @@ func run() error {
 	srv.SetAutostartController(autostartController)
 	defer rt.Stop()
 
-	httpSrv := &http.Server{
+	// Два листенера (Hearth v1, этап 2, ТЗ «Безопасность»): публичный
+	// (cfg.ListenAddr, уходит в туннель — PWA, хаб, healthz) и админский
+	// (cfg.AdminListenAddr, привязан к 127.0.0.1 — админка, мастер, код
+	// сопряжения, QR). Админский листенер в туннель не включается.
+	adminAddr := cfg.AdminListenAddr
+	if adminAddr == "" {
+		adminAddr = config.DefaultAdminListenAddr
+	}
+	publicSrv := &http.Server{
 		Addr:    cfg.ListenAddr,
-		Handler: srv.Handler(),
+		Handler: srv.PublicHandler(),
+	}
+	adminSrv := &http.Server{
+		Addr:    adminAddr,
+		Handler: srv.AdminHandler(),
 	}
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
-		log.Printf("hearthd %s listening on %s (data dir: %s)", version, cfg.ListenAddr, cfg.DataDir)
-		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- fmt.Errorf("listen: %w", err)
+		log.Printf("hearthd %s listening on %s (admin: %s, data dir: %s)", version, cfg.ListenAddr, adminAddr, cfg.DataDir)
+		if err := publicSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("public listen: %w", err)
+		}
+	}()
+	go func() {
+		if err := adminSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("admin listen: %w", err)
 		}
 	}()
 
 	// Фаза 5, §5.4: первый запуск — автоматически открыть мастер в браузере.
-	// Ждём, пока порт начнёт принимать соединения, чтобы не открыть страницу
-	// раньше демона.
+	// Мастер живёт на админском листенере (Hearth v1, этап 2). Ждём, пока
+	// порт начнёт принимать соединения, чтобы не открыть страницу раньше
+	// демона.
 	go func() {
-		waitForListen(cfg.ListenAddr, 3*time.Second)
+		waitForListen(adminAddr, 3*time.Second)
 		maybeOpenWizard(cfg)
 	}()
 
@@ -163,8 +181,15 @@ func run() error {
 		log.Printf("hearthd: %s received, shutting down", sig)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := httpSrv.Shutdown(ctx); err != nil {
-			return fmt.Errorf("shutdown: %w", err)
+		var firstErr error
+		if err := publicSrv.Shutdown(ctx); err != nil {
+			firstErr = fmt.Errorf("shutdown public: %w", err)
+		}
+		if err := adminSrv.Shutdown(ctx); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("shutdown admin: %w", err)
+		}
+		if firstErr != nil {
+			return firstErr
 		}
 		// store.Close() runs via defer; exit 0 (controller ruling, Task 7).
 		return nil

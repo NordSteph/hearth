@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +43,15 @@ const (
 	errUnauthorized = "unauthorized"
 	// errAgentNotFound is the frozen error text for an unknown agent.
 	errAgentNotFound = "агент не найден"
+	// maxPairAttempts — число неудачных pair-попыток на соединение
+	// (Hearth v1, этап 2, ТЗ «Безопасность»: число попыток ограничено).
+	// После исчерпания соединение закрывается.
+	maxPairAttempts = 5
+	// closeGrace даёт writePump доставить последний pair.err до закрытия
+	// соединения после исчерпания попыток.
+	closeGrace = 150 * time.Millisecond
+	// errPairLimit — ответ на pair-попытку после исчерпания лимита.
+	errPairLimit = "превышено число попыток"
 )
 
 // HubConfig bundles the hub dependencies.
@@ -48,6 +59,10 @@ type HubConfig struct {
 	Pair     *pairing.Service
 	Registry *adapter.Registry
 	Store    *store.Store
+	// PublicAddr — адрес публичного листенера демона (host:port).
+	// Используется Origin-проверкой WS (Hearth v1, этап 2, ТЗ
+	// «Безопасность»).
+	PublicAddr string
 }
 
 // Hub serves WebSocket client connections: pairing, token auth, chat
@@ -71,13 +86,54 @@ type Hub struct {
 
 // New returns a Hub wired to the given dependencies.
 func New(cfg HubConfig) *Hub {
-	// CheckOrigin is allow-all (Task 7 ruling, v1.0): external clients
-	// connect from any origin; the bundled web page is Same-Origin
-	// anyway. Revisit only if the threat model changes.
-	upgrader := websocket.Upgrader{
-		CheckOrigin: func(r *http.Request) bool { return true },
+	h := &Hub{cfg: cfg, clients: make(map[*client]struct{})}
+	// Hearth v1, этап 2 (ТЗ «Безопасность»): allow-all CheckOrigin
+	// (решение Task 7, v1.0) заменён списком разрешённых Origin —
+	// собственный loopback-адрес демона и текущий адрес туннеля.
+	h.upgrader = websocket.Upgrader{CheckOrigin: h.checkOrigin}
+	return h
+}
+
+// checkOrigin — список разрешённых WS-соединений (Hearth v1, этап 2, ТЗ
+// «Безопасность»: «WebSocket только со своего адреса»). Разрешены:
+// loopback-Origin публичного порта демона и текущий Origin туннеля
+// (trycloudflare). Origin отсутствует (не-браузерный клиент) — отказ.
+func (h *Hub) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
 	}
-	return &Hub{cfg: cfg, upgrader: upgrader, clients: make(map[*client]struct{})}
+	if h.loopbackPublicOrigin(origin) {
+		return true
+	}
+	h.mu.Lock()
+	tu := h.tunnelURL
+	h.mu.Unlock()
+	return sameOrigin(tu, origin)
+}
+
+// loopbackPublicOrigin проверяет, что origin — http://127.0.0.1:<порт>
+// или http://localhost:<порт> того же порта, что и публичный листенер.
+func (h *Hub) loopbackPublicOrigin(origin string) bool {
+	_, port, err := net.SplitHostPort(h.cfg.PublicAddr)
+	if err != nil || port == "" {
+		return false
+	}
+	return origin == "http://127.0.0.1:"+port || origin == "http://localhost:"+port
+}
+
+// sameOrigin сравнивает Origin со scheme://host произвольного URL.
+// Рантайт туннеля передаёт полный URL или только хост — второй
+// трактуется как https (trycloudflare всегда выдаёт https).
+func sameOrigin(rawURL, origin string) bool {
+	if rawURL == "" {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return !strings.Contains(rawURL, "://") && origin == "https://"+rawURL
+	}
+	return origin == u.Scheme+"://"+u.Host
 }
 
 // Handler returns the HTTP handler serving WebSocket connections. Mount
@@ -120,6 +176,10 @@ type client struct {
 	mu     sync.Mutex
 	authed bool
 	device pairing.Device
+
+	// pairAttempts — число неудачных pair-попыток; принадлежит горутине
+	// чтения (handle вызывается из readPump), гонки нет.
+	pairAttempts int
 }
 
 // close tears the connection down exactly once: cancels the per-connection
@@ -259,9 +319,20 @@ func (c *client) handle(ctx context.Context, data []byte) {
 // connection is NOT authenticated by pairing (the client must auth
 // separately). Tokens are never logged.
 func (c *client) handlePair(m envelope) {
+	// Hearth v1, этап 2: лимит попыток исчерпан — ответ и (ниже) закрытие.
+	if c.pairAttempts >= maxPairAttempts {
+		c.sendJSON(pairErrMsg{Type: msgPairErr, Error: errPairLimit})
+		return
+	}
 	token, dev, err := c.hub.cfg.Pair.Pair(m.Code, m.DeviceName)
 	if err != nil {
+		c.pairAttempts++
 		c.sendJSON(pairErrMsg{Type: msgPairErr, Error: pairErrorText(err)})
+		if c.pairAttempts >= maxPairAttempts {
+			// Перебор кода с этого соединения остановлен: закрываем
+			// соединение после доставки последней ошибки (closeGrace).
+			time.AfterFunc(closeGrace, c.close)
+		}
 		return
 	}
 	c.sendJSON(pairOKMsg{

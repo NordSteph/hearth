@@ -4,9 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +28,18 @@ type testEnv struct {
 	store *store.Store
 	pair  *pairing.Service
 	wsURL string
+	// publicAddr — host:port тестового сервера; в тестах играет роль
+	// «публичного листенера» для Origin-проверки (Hearth v1, этап 2).
+	publicAddr string
+}
+
+// publicAddrPort — порт из publicAddr.
+func (e *testEnv) publicAddrPort() string {
+	_, port, err := net.SplitHostPort(e.publicAddr)
+	if err != nil {
+		return e.publicAddr
+	}
+	return port
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -37,16 +52,40 @@ func newTestEnv(t *testing.T) *testEnv {
 	ps := pairing.New(st)
 	reg := adapter.NewRegistry()
 	reg.Register(mock.New())
-	h := New(HubConfig{Pair: ps, Registry: reg, Store: st})
-	srv := httptest.NewServer(h.Handler())
+
+	// Отложенный handler: порт httptest становится известен только после
+	// запуска сервера, а хабу нужен PublicAddr для Origin-проверки.
+	// Запросы приходят лишь после возврата newTestEnv; мьютекс даёт
+	// отсутствие гонок под -race.
+	var mu sync.Mutex
+	var handler http.Handler
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		h := handler
+		mu.Unlock()
+		if h == nil {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
 	t.Cleanup(srv.Close)
+	publicAddr := strings.TrimPrefix(srv.URL, "http://")
+	h := New(HubConfig{Pair: ps, Registry: reg, Store: st, PublicAddr: publicAddr})
+	mu.Lock()
+	handler = h.Handler()
+	mu.Unlock()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
-	return &testEnv{hub: h, store: st, pair: ps, wsURL: wsURL}
+	return &testEnv{hub: h, store: st, pair: ps, wsURL: wsURL, publicAddr: publicAddr}
 }
 
 func dial(t *testing.T, env *testEnv) *websocket.Conn {
 	t.Helper()
-	c, _, err := websocket.DefaultDialer.Dial(env.wsURL, nil)
+	// Hearth v1, этап 2: Origin-заголовок обязателен — собственный
+	// loopback-адрес тестового сервера.
+	hdr := http.Header{}
+	hdr.Set("Origin", "http://"+env.publicAddr)
+	c, _, err := websocket.DefaultDialer.Dial(env.wsURL, hdr)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
