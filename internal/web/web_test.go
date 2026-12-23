@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,9 @@ type testEnv struct {
 	pair   *pairing.Service
 	owner  pairing.Device
 	token  string
+	// publicAddr — host:port тестового сервера; для Origin-проверки WS
+	// (Hearth v1, этап 2).
+	publicAddr string
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -49,12 +53,30 @@ func newTestEnv(t *testing.T) *testEnv {
 	ps := pairing.New(st)
 	reg := adapter.NewRegistry()
 	reg.Register(mock.New())
-	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st})
+
+	// Отложенный handler: порт httptest известен только после запуска,
+	// а хабу нужен PublicAddr для Origin-проверки (Hearth v1, этап 2).
+	var mu sync.Mutex
+	var handler http.Handler
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		h := handler
+		mu.Unlock()
+		if h == nil {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		h.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	publicAddr := strings.TrimPrefix(srv.URL, "http://")
+	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st, PublicAddr: publicAddr})
 	cfg := &config.Config{ListenAddr: "127.0.0.1:8787", DataDir: t.TempDir()}
 	w := New(h, ps, reg, st, cfg)
-	srv := httptest.NewServer(w.Handler())
-	t.Cleanup(srv.Close)
-	env := &testEnv{srv: srv, web: w, store: st, dbPath: dbPath, pair: ps}
+	mu.Lock()
+	handler = w.Handler()
+	mu.Unlock()
+	env := &testEnv{srv: srv, web: w, store: st, dbPath: dbPath, pair: ps, publicAddr: publicAddr}
 	env.owner, env.token = pairOwner(t, env)
 	return env
 }
@@ -254,7 +276,10 @@ func TestQR(t *testing.T) {
 func TestWSMounted(t *testing.T) {
 	env := newTestEnv(t)
 	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/ws"
-	c, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	// Hearth v1, этап 2: Origin обязателен — собственный loopback-адрес.
+	hdr := http.Header{}
+	hdr.Set("Origin", "http://"+env.publicAddr)
+	c, _, err := websocket.DefaultDialer.Dial(wsURL, hdr)
 	if err != nil {
 		t.Fatalf("dial /ws: %v", err)
 	}

@@ -108,7 +108,7 @@ func run() error {
 	buildAdapters(cfg, reg)
 	startDiscovery(cfg)
 
-	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st})
+	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st, PublicAddr: cfg.ListenAddr})
 	srv := web.New(h, ps, reg, st, cfg)
 
 	// First launch: with an empty device list, create an owner pair code

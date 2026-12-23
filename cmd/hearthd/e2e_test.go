@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -123,7 +124,24 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 	defer st.Close()
 	ps := pairing.New(st)
 	reg := adapter.NewRegistry()
-	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st})
+
+	// Отложенный handler: порт hs известен только после запуска, а хабу
+	// нужен PublicAddr для Origin-проверки (Hearth v1, этап 2).
+	var mu sync.Mutex
+	var handler http.Handler
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hh := handler
+		mu.Unlock()
+		if hh == nil {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		hh.ServeHTTP(w, r)
+	}))
+	defer hs.Close()
+	publicAddr := strings.TrimPrefix(hs.URL, "http://")
+	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st, PublicAddr: publicAddr})
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
 		DataDir:    dir,
@@ -132,8 +150,9 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 		},
 	}
 	srv := web.New(h, ps, reg, st, cfg)
-	hs := httptest.NewServer(srv.Handler())
-	defer hs.Close()
+	mu.Lock()
+	handler = srv.Handler()
+	mu.Unlock()
 
 	// UDP-слушатель на loopback — принимает LAN-маяки. Привязан до
 	// запуска туннеля, поэтому первый маяк не теряется.
@@ -173,7 +192,11 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 	}
 	dialer := *websocket.DefaultDialer
 	dialer.HandshakeTimeout = 5 * time.Second
-	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(hs.URL, "http")+"/ws", nil)
+	// Hearth v1, этап 2: Origin обязателен — собственный loopback-адрес
+	// демона.
+	hdr := http.Header{}
+	hdr.Set("Origin", "http://"+publicAddr)
+	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(hs.URL, "http")+"/ws", hdr)
 	if err != nil {
 		t.Fatal(err)
 	}
