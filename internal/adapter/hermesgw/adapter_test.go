@@ -1,0 +1,450 @@
+package hermesgw
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/NordSteph/hearth/internal/adapter"
+	"github.com/gorilla/websocket"
+)
+
+// recorder logs the RPC calls the adapter makes, for assertions.
+type recorder struct {
+	mu    sync.Mutex
+	calls []rpcCall
+}
+
+type rpcCall struct {
+	Method string
+	Params map[string]any
+}
+
+func (r *recorder) add(m string, p map[string]any) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, rpcCall{Method: m, Params: p})
+}
+
+func (r *recorder) methods() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.calls))
+	for i, c := range r.calls {
+		out[i] = c.Method
+	}
+	return out
+}
+
+func (r *recorder) find(method string) (rpcCall, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.calls {
+		if c.Method == method {
+			return c, true
+		}
+	}
+	return rpcCall{}, false
+}
+
+func (r *recorder) count(method string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n := 0
+	for _, c := range r.calls {
+		if c.Method == method {
+			n++
+		}
+	}
+	return n
+}
+
+// gwServer is a configurable fake gateway: a router over one WebSocket
+// connection that answers RPCs and can push events after prompt.submit.
+type gwServer struct {
+	rec        recorder
+	mu         sync.Mutex
+	responders map[string]func(params map[string]any, ws *websocket.Conn) (any, error)
+	// afterSubmit event frames, pushed right after prompt.submit is answered.
+	afterSubmit []map[string]any
+}
+
+func newGwServer() *gwServer {
+	return &gwServer{responders: map[string]func(map[string]any, *websocket.Conn) (any, error){}}
+}
+
+func (g *gwServer) responder(method string, fn func(params map[string]any, ws *websocket.Conn) (any, error)) {
+	g.mu.Lock()
+	g.responders[method] = fn
+	g.mu.Unlock()
+}
+
+func (g *gwServer) setAfterSubmit(events ...map[string]any) {
+	g.mu.Lock()
+	g.afterSubmit = events
+	g.mu.Unlock()
+}
+
+func (g *gwServer) handler(ws *websocket.Conn) {
+	defer ws.Close()
+	for {
+		var frame struct {
+			ID     int            `json:"id"`
+			Method string         `json:"method"`
+			Params map[string]any `json:"params"`
+		}
+		if err := ws.ReadJSON(&frame); err != nil {
+			return
+		}
+		g.rec.add(frame.Method, frame.Params)
+		g.mu.Lock()
+		fn := g.responders[frame.Method]
+		events := g.afterSubmit
+		g.mu.Unlock()
+		if fn != nil {
+			result, rpcErr := fn(frame.Params, ws)
+			if rpcErr != nil {
+				_ = ws.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "error": rpcErr})
+				continue
+			}
+			_ = ws.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "result": result})
+		} else {
+			_ = ws.WriteJSON(map[string]any{"jsonrpc": "2.0", "id": frame.ID, "result": map[string]any{}})
+		}
+		if frame.Method == "prompt.submit" {
+			for _, ev := range events {
+				_ = ws.WriteJSON(map[string]any{"jsonrpc": "2.0", "method": "event", "params": ev})
+			}
+		}
+	}
+}
+
+func newTestAdapter(t *testing.T, g *gwServer) *Adapter {
+	t.Helper()
+	fg := newFakeGateway(t, g.handler)
+	a, err := New(Config{Attacher: attacherFor(fg, "tok-gw"), RPCTimeout: 5 * time.Second, StreamTimeout: 5 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func deltaEvent(sid, admID, text string) map[string]any {
+	return map[string]any{
+		"type": "message.delta", "session_id": sid, "admission_id": admID,
+		"payload": map[string]any{"text": text},
+	}
+}
+
+func completeEvent(sid, admID, outcome string) map[string]any {
+	return map[string]any{
+		"type": "message.complete", "session_id": sid, "admission_id": admID,
+		"payload": map[string]any{"outcome": outcome, "status": outcome},
+	}
+}
+
+// drain reads the stream until Done or error and returns the text.
+func drain(t *testing.T, s adapter.Stream) string {
+	t.Helper()
+	var text string
+	for {
+		chunk, err := s.Recv()
+		if err != nil {
+			return text
+		}
+		text += chunk.Text
+		if chunk.Done {
+			return text
+		}
+	}
+}
+
+func TestAdapterSessionsMergesScopes(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.list", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		scope, _ := params["scope"].(string)
+		if scope == "stored" {
+			return map[string]any{
+				"scope": "stored",
+				"sessions": []any{
+					map[string]any{"session_id": "live-1", "title": "Live one", "started_at": 100.0},
+					map[string]any{"session_id": "stored-9", "title": "Stored nine", "started_at": 50.0},
+				},
+			}, nil
+		}
+		return map[string]any{
+			"scope": "live",
+			"sessions": []any{
+				map[string]any{"session_id": "live-2", "title": "Live two", "started_at": 200.0},
+				map[string]any{"session_id": "live-1", "title": "Live one", "started_at": 100.0},
+			},
+		}, nil
+	})
+	a := newTestAdapter(t, g)
+	sessions, err := a.Sessions(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// live-1 appears in both scopes; merged once, newest first.
+	if len(sessions) != 3 {
+		t.Fatalf("sessions = %d, want 3: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != "live-2" || sessions[0].Title != "Live two" {
+		t.Errorf("first = %+v, want live-2", sessions[0])
+	}
+	if !sessions[0].UpdatedAt.Equal(epochToTime(200)) {
+		t.Errorf("UpdatedAt = %v, want %v", sessions[0].UpdatedAt, epochToTime(200))
+	}
+	ids := []string{sessions[0].ID, sessions[1].ID, sessions[2].ID}
+	if ids[1] != "live-1" || ids[2] != "stored-9" {
+		t.Errorf("order = %v, want [live-2 live-1 stored-9]", ids)
+	}
+}
+
+func TestAdapterSessionsStoredFailureTolerated(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.list", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		if scope, _ := params["scope"].(string); scope == "stored" {
+			return nil, errors.New("stored scope unavailable")
+		}
+		return map[string]any{"sessions": []any{
+			map[string]any{"session_id": "live-1", "title": "T", "started_at": 1.0},
+		}}, nil
+	})
+	a := newTestAdapter(t, g)
+	sessions, err := a.Sessions(context.Background())
+	if err != nil {
+		t.Fatalf("stored failure must not be fatal: %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].ID != "live-1" {
+		t.Fatalf("sessions = %+v", sessions)
+	}
+}
+
+func TestAdapterCreateSession(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.create", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": "local-abc123", "message_count": 0}, nil
+	})
+	a := newTestAdapter(t, g)
+	sid, err := a.CreateSession(context.Background(), "Привет")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sid != "local-abc123" {
+		t.Errorf("sid = %q", sid)
+	}
+	call, ok := g.rec.find("session.create")
+	if !ok {
+		t.Fatal("session.create not called")
+	}
+	if call.Params["title"] != "Привет" {
+		t.Errorf("title = %v", call.Params["title"])
+	}
+}
+
+func TestAdapterCreateSessionTitleRetry(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.create", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		if _, hasTitle := params["title"]; hasTitle {
+			return nil, &RPCError{Code: -32602, Message: "title rejected"}
+		}
+		return map[string]any{"session_id": "local-noTitle"}, nil
+	})
+	a := newTestAdapter(t, g)
+	sid, err := a.CreateSession(context.Background(), "заголовок")
+	if err != nil {
+		t.Fatalf("retry after rejected title must succeed: %v", err)
+	}
+	if sid != "local-noTitle" {
+		t.Errorf("sid = %q", sid)
+	}
+	if n := g.rec.count("session.create"); n != 2 {
+		t.Errorf("session.create calls = %d, want 2", n)
+	}
+}
+
+func TestAdapterChatNewSessionStreams(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.create", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": "local-new1"}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-1", "status": "queued"}, nil
+	})
+	g.setAfterSubmit(
+		deltaEvent("local-new1", "adm-1", "Че"),
+		deltaEvent("local-new1", "adm-1", "м!"),
+		completeEvent("local-new1", "adm-1", "completed"),
+	)
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{Text: "м!"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if got := drain(t, stream); got != "Чем!" {
+		t.Errorf("text = %q, want Чем!", got)
+	}
+	methods := g.rec.methods()
+	if len(methods) != 2 || methods[0] != "session.create" || methods[1] != "prompt.submit" {
+		t.Errorf("methods = %v, want [session.create prompt.submit] (no resume for a fresh session)", methods)
+	}
+	sub, ok := g.rec.find("prompt.submit")
+	if !ok || sub.Params["session_id"] != "local-new1" {
+		t.Errorf("submit params = %+v", sub.Params)
+	}
+	if s, _ := sub.Params["submission_id"].(string); s == "" {
+		t.Error("submission_id empty")
+	}
+}
+
+func TestAdapterChatExistingSessionResumes(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.resume", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": params["session_id"], "messages": []any{}}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-9", "status": "queued"}, nil
+	})
+	g.setAfterSubmit(
+		deltaEvent("local-old", "adm-9", "ок"),
+		completeEvent("local-old", "adm-9", "completed"),
+	)
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-old", Text: "привет"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if got := drain(t, stream); got != "ок" {
+		t.Errorf("text = %q", got)
+	}
+	resume, ok := g.rec.find("session.resume")
+	if !ok {
+		t.Fatal("session.resume not called for an existing session")
+	}
+	if resume.Params["session_id"] != "local-old" {
+		t.Errorf("resume params = %+v", resume.Params)
+	}
+}
+
+func TestAdapterChatSkipsForeignAdmission(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.resume", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": params["session_id"]}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-mine", "status": "queued"}, nil
+	})
+	g.setAfterSubmit(
+		deltaEvent("local-x", "adm-other", "чужое"),
+		deltaEvent("local-x", "adm-mine", "моё"),
+		completeEvent("local-x", "adm-mine", "completed"),
+	)
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-x", Text: "т"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if got := drain(t, stream); got != "моё" {
+		t.Errorf("text = %q, want моё (foreign admission must be skipped)", got)
+	}
+}
+
+func TestAdapterChatInterruptedIsDone(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.resume", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": params["session_id"]}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-i", "status": "queued"}, nil
+	})
+	g.setAfterSubmit(
+		deltaEvent("local-i", "adm-i", "частично"),
+		completeEvent("local-i", "adm-i", "interrupted"),
+	)
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-i", Text: "д"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if got := drain(t, stream); got != "частично" {
+		t.Errorf("text = %q", got)
+	}
+}
+
+func TestAdapterChatFailedOutcomeErrors(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.resume", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": params["session_id"]}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-e", "status": "queued"}, nil
+	})
+	g.setAfterSubmit(completeEvent("local-e", "adm-e", "error"))
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-e", Text: "п"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err := stream.Recv(); err == nil {
+		t.Fatal("want error for failed outcome, got nil")
+	}
+}
+
+func TestAdapterHistoryFiltersRolesAndLimits(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.transcript", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{
+			"session_id": "local-h",
+			"rows": []any{
+				map[string]any{"role": "user", "text": "вопрос1", "timestamp": 10.0, "row_kind": "message"},
+				map[string]any{"role": "assistant", "text": "ответ1", "timestamp": 11.0, "row_kind": "message"},
+				map[string]any{"role": "tool", "text": "tool output", "timestamp": 12.0, "row_kind": "tool_call"},
+				map[string]any{"role": "user", "text": "вопрос2", "timestamp": 13.0, "row_kind": "message"},
+			},
+		}, nil
+	})
+	a := newTestAdapter(t, g)
+	msgs, err := a.History(context.Background(), "local-h", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("msgs = %d, want 2: %+v", len(msgs), msgs)
+	}
+	if msgs[0].Role != "assistant" || msgs[0].Text != "ответ1" {
+		t.Errorf("msgs[0] = %+v", msgs[0])
+	}
+	if msgs[1].Role != "user" || msgs[1].Text != "вопрос2" {
+		t.Errorf("msgs[1] = %+v", msgs[1])
+	}
+	if !msgs[1].CreatedAt.Equal(epochToTime(13)) {
+		t.Errorf("CreatedAt = %v, want %v", msgs[1].CreatedAt, epochToTime(13))
+	}
+}
+
+func TestAdapterStatus(t *testing.T) {
+	g := newGwServer()
+	g.responder("ping", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"pong": true}, nil
+	})
+	a := newTestAdapter(t, g)
+	status, err := a.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "online" {
+		t.Errorf("status = %q, want online", status)
+	}
+}
+
+var _ adapter.Agent = (*Adapter)(nil)
+var _ adapter.SessionCreator = (*Adapter)(nil)
+var _ adapter.HistoryAgent = (*Adapter)(nil)
