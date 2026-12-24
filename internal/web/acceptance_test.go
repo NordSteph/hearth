@@ -39,7 +39,12 @@ func TestAcceptance_Stage2_ValidCodeStillHiddenFromPublic(t *testing.T) {
 	if presp.StatusCode != http.StatusNotFound {
 		t.Errorf("GET /qr.png на публичном листенере: status = %d, want 404", presp.StatusCode)
 	}
-	// Админский листенер: QR рисуется (200, PNG-магия).
+	// Админский листенер: QR рисуется (200, PNG-магия). Hearth v1, этап 6:
+	// гейт туннеля снят online-статусом — смысл приёмки не меняется:
+	// публичный листенер код по-прежнему не отдаёт.
+	env.web.SetTunnelStatus(func() TunnelStatus {
+		return TunnelStatus{Status: "online", URL: "https://abc-xyz.trycloudflare.com"}
+	})
 	aresp, body := get(t, env, qrPath)
 	if aresp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /qr.png на админском листенере: status = %d, want 200", aresp.StatusCode)

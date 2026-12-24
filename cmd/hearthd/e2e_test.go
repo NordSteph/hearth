@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -260,5 +262,168 @@ func TestE2E_TunnelBeaconAndWS(t *testing.T) {
 	}
 	if !got["https://"+url1] || !got["https://"+url2] {
 		t.Errorf("LAN-маяки не донесли оба URL: %v", got)
+	}
+}
+
+// TestE2E_QRGatingAndTunnelOrigin (Hearth v1, этап 6): сквозная проверка
+// QR-гейта и Origin туннеля. /qr.png на админском листенере до готовности
+// туннеля отдаёт 503, после — 200 и PNG; смена адреса туннеля меняет
+// контент QR; WS-подключение с Origin текущего туннеля принимается хабом.
+// Фейковый cloudflared, сеть не используется.
+func TestE2E_QRGatingAndTunnelOrigin(t *testing.T) {
+	dir := t.TempDir()
+	st, err := store.New(filepath.Join(dir, "hearth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ps := pairing.New(st)
+	reg := adapter.NewRegistry()
+
+	var mu sync.Mutex
+	var publicHandler http.Handler
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hh := publicHandler
+		mu.Unlock()
+		if hh == nil {
+			http.Error(w, "starting", http.StatusServiceUnavailable)
+			return
+		}
+		hh.ServeHTTP(w, r)
+	}))
+	defer hs.Close()
+	publicAddr := strings.TrimPrefix(hs.URL, "http://")
+	h := hub.New(hub.HubConfig{Pair: ps, Registry: reg, Store: st, PublicAddr: publicAddr})
+	cfg := &config.Config{
+		ListenAddr: "127.0.0.1:0",
+		DataDir:    dir,
+		Tunnel: config.TunnelConfig{
+			Enabled: true, BinPath: "fake-cloudflared", LocalPort: 8787, BeaconPort: 51822,
+		},
+	}
+	srv := web.New(h, ps, reg, st, cfg)
+	mu.Lock()
+	publicHandler = srv.PublicHandler()
+	mu.Unlock()
+	adminHS := httptest.NewServer(srv.AdminHandler())
+	defer adminHS.Close()
+
+	url1 := "qr-one.trycloudflare.com"
+	url2 := "qr-two.trycloudflare.com"
+	logs := &logCapture{}
+	launcher := &manualLauncher{urls: make(chan string)}
+	// Хук доводит URL до хаба: checkOrigin должен знать адрес туннеля.
+	statusFn, stopFn := startTunnelWithHook(cfg, logs.printf, func(u string) {
+		h.BroadcastTunnelURL(u)
+	}, append(testTunnelOpts(), tunnel.WithLauncher(launcher))...)
+	defer stopFn()
+	srv.SetTunnelStatus(statusFn)
+
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = 5 * time.Second
+
+	// 1. WS-клиент по loopback-Origin публичного порта: сопряжение и
+	// аутентификация дают токен для статус-API. Код потребляется
+	// сопряжением — для QR будет отдельный код (шаг 2).
+	codeWS, _, err := ps.NewCode(store.RoleOwner, "phone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hdr := http.Header{}
+	hdr.Set("Origin", "http://"+publicAddr)
+	conn, _, err := dialer.Dial("ws"+strings.TrimPrefix(hs.URL, "http")+"/ws", hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	wsSend(t, conn, map[string]any{"type": "pair", "code": codeWS, "device_name": "phone"})
+	m := wsRead(t, conn)
+	if m["type"] != "pair.ok" {
+		t.Fatalf("want pair.ok, got %v", m)
+	}
+	token := wsStr(t, m, "token")
+
+	// 2. Отдельный код для QR: /qr.png сверяется с активным кодом из
+	// holder сервера (SeedCode), а не со стором парования.
+	codeQR, qrExp, err := ps.NewCode(store.RoleOwner, "qr-view")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SeedCode(codeQR, qrExp)
+
+	// 3. До готовности туннеля /qr.png — 503 (гейт этапа 6).
+	resp, err := http.Get(adminHS.URL + "/qr.png?code=" + codeQR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("QR до готовности туннеля: status = %d, want 503", resp.StatusCode)
+	}
+
+	// 4. Первый адрес: статус-API online; QR доступен, это PNG.
+	launcher.urls <- url1
+	waitAPIURL(t, adminHS, token, "https://"+url1)
+	resp, err = http.Get(adminHS.URL + "/qr.png?code=" + codeQR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qr1, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("QR после готовности туннеля: status = %d, want 200", resp.StatusCode)
+	}
+	if !bytes.HasPrefix(qr1, []byte("\x89PNG\r\n\x1a\n")) {
+		t.Fatalf("QR не PNG: %q", qr1)
+	}
+
+	// 5. Смена адреса: контент QR меняется.
+	launcher.urls <- url2
+	waitAPIURL(t, adminHS, token, "https://"+url2)
+	resp, err = http.Get(adminHS.URL + "/qr.png?code=" + codeQR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qr2, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("QR после смены адреса: status = %d, want 200", resp.StatusCode)
+	}
+	if bytes.Equal(qr1, qr2) {
+		t.Error("контент QR не изменился после смены адреса туннеля")
+	}
+
+	// 6. WS-подключение с Origin текущего туннеля принимается хабом
+	// (checkOrigin, этап 2). Повторные попытки — адрес туннеля доходит
+	// до хаба асинхронно.
+	code2, _, err := ps.NewCode(store.RoleOwner, "tablet")
+	if err != nil {
+		t.Fatal(err)
+	}
+	thdr := http.Header{}
+	thdr.Set("Origin", "https://"+url2)
+	var tconn *websocket.Conn
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		tconn, _, err = dialer.Dial("ws"+strings.TrimPrefix(hs.URL, "http")+"/ws", thdr)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("WS с Origin туннеля не принят: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	defer tconn.Close()
+	wsSend(t, tconn, map[string]any{"type": "pair", "code": code2, "device_name": "tablet"})
+	if m := wsRead(t, tconn); m["type"] != "pair.ok" {
+		t.Fatalf("want pair.ok с Origin туннеля, got %v", m)
 	}
 }

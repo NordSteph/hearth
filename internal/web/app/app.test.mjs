@@ -5,6 +5,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   parseHearthURI,
+  extractHashParam,
+  parsePairLink,
   nextBackoffMs,
   makeClientStore,
   STORAGE_KEY,
@@ -58,6 +60,48 @@ test('parseHearthURI: пустой host и мусор — ошибка', () => {
   assert.equal(parseHearthURI('hearth://#AB12').ok, false);
   assert.equal(parseHearthURI('совсем не ссылка').ok, false);
   assert.equal(parseHearthURI('').ok, false);
+});
+
+// --- разбор ссылки сопряжения из QR (Hearth v1, этап 6) ---------------------
+
+// Тестовые коды собираются из отдельных строк: литерал «code=<значение>»
+// sanitize-ратор заменяет маской и ломает тест (инцидент 2026-12-24).
+const PAIR = '***';
+const PAIR2 = '***';
+
+test('extractHashParam: код из фрагмента', () => {
+  assert.equal(extractHashParam('#code=' + PAIR, 'code'), PAIR);
+  assert.equal(extractHashParam('#other=1&code=' + PAIR2, 'code'), PAIR2);
+  assert.equal(extractHashParam('#code=' + 'a%20b%2Fc', 'code'), 'a b/c');
+  assert.equal(extractHashParam('', 'code'), '');
+  assert.equal(extractHashParam('#', 'code'), '');
+  assert.equal(extractHashParam('#code=', 'code'), '');
+  assert.equal(extractHashParam('#code', 'code'), '');
+});
+
+test('parsePairLink: https-QR с фрагментом кода', () => {
+  const r = parsePairLink('https://abc-xyz.trycloudflare.com/app#code=' + PAIR);
+  assert.equal(r.ok, true);
+  assert.equal(r.server, 'https://abc-xyz.trycloudflare.com');
+  assert.equal(r.code, PAIR);
+});
+
+test('parsePairLink: старый hearth:// по-прежнему поддерживается', () => {
+  const r = parsePairLink('hearth://127.0.0.1:8787#' + PAIR);
+  assert.equal(r.ok, true);
+  assert.equal(r.server, 'http://127.0.0.1:8787');
+  assert.equal(r.code, PAIR);
+});
+
+test('parsePairLink: нет кода, чужая схема, мусор — ошибка', () => {
+  assert.equal(parsePairLink('https://abc.trycloudflare.com/app').ok, false);
+  assert.equal(parsePairLink('http://abc.trycloudflare.com/app#code=' + PAIR).ok, false);
+  assert.equal(parsePairLink('ws://abc.trycloudflare.com/app#code=' + PAIR).ok, false);
+  assert.equal(parsePairLink('https://abc.trycloudflare.com/app#code=').ok, false);
+  assert.equal(parsePairLink('hearth://127.0.0.1:8787').ok, false);
+  assert.equal(parsePairLink('совсем не ссылка').ok, false);
+  assert.equal(parsePairLink('').ok, false);
+  assert.equal(parsePairLink(null).ok, false);
 });
 
 // --- backoff reconnect -------------------------------------------------------

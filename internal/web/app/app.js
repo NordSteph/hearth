@@ -36,6 +36,43 @@ export function parseHearthURI(text) {
   return { ok: true, server, code };
 }
 
+// Извлечение параметра из фрагмента URL: '#code=***' → 'ABC123';
+// '#a=1&code=***' → 'XYZ789'. Нет параметра или он пуст — ''.
+export function extractHashParam(hash, key) {
+  const h = String(hash || '').replace(/^#/, '');
+  for (const part of h.split('&')) {
+    const i = part.indexOf('=');
+    if (i > 0 && part.slice(0, i) === key) {
+      try {
+        return decodeURIComponent(part.slice(i + 1));
+      } catch {
+        return part.slice(i + 1);
+      }
+    }
+  }
+  return '';
+}
+
+// Разбор ссылки сопряжения (Hearth v1, этап 6): «hearth://host[:порт]#код»
+// и «https://host[/путь]#code=***». Успех: {ok:true, server, code}; иначе
+// {ok:false}. server — origin для будущего WS-подключения (https→wss).
+export function parsePairLink(text) {
+  if (typeof text !== 'string') return { ok: false };
+  const t = text.trim();
+  if (!t) return { ok: false };
+  if (/^hearth:/i.test(t)) return parseHearthURI(t);
+  let u;
+  try {
+    u = new URL(t);
+  } catch {
+    return { ok: false };
+  }
+  if (u.protocol !== 'https:' || !u.hostname) return { ok: false };
+  const code = extractHashParam(u.hash, 'code');
+  if (!code) return { ok: false };
+  return { ok: true, server: u.origin, code };
+}
+
 // Экспоненциальная задержка переподключения: 1с, 2с, 4с, …, потолок 30с.
 export function nextBackoffMs(attempt) {
   const a = Math.max(1, Math.floor(Number(attempt) || 1));
@@ -707,6 +744,50 @@ function startApp() {
     };
   });
 
+  // --- авто-сопряжение из QR (Hearth v1, этап 6) ---
+
+  // Сканер QR открывает приложение с фрагментом #code=***: сервер — текущий
+  // origin, одно сканирование заменяет ручной ввод. Фрагмент затем затирается,
+  // чтобы перезагрузка не сопряжала заново.
+  function autoPair(code) {
+    showScreen('pair');
+    $('pair-err').hidden = true;
+    const deviceName = 'телефон';
+    state.rec = { server: location.origin, token: '', device_id: '', device_name: deviceName };
+    setStatus('сопряжение…');
+    const ws = new WebSocket(wsURLFor(location.origin));
+    state.ws = ws;
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ type: 'pair', code, device_name: deviceName }));
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      if (msg.type !== 'pair.ok' && msg.type !== 'pair.err') return;
+      state.ws = null;
+      try { ws.close(); } catch { /* не критично */ }
+      scrubPairHash();
+      if (msg.type === 'pair.ok') {
+        onPairOK(msg);
+        connect(store.load());
+      } else {
+        showPairError(msg.error || 'сервер отклонил код сопряжения');
+      }
+    };
+    ws.onerror = () => {};
+    ws.onclose = () => {
+      if (state.ws !== ws) return;
+      state.ws = null;
+      if ($('screen-pair').hidden) showPairError('Сервер недоступен.');
+    };
+  }
+
+  function scrubPairHash() {
+    try {
+      history.replaceState(null, '', location.pathname + location.search);
+    } catch { /* не критично */ }
+  }
+
   // --- вкладки ---
 
   $('tab-chat').addEventListener('click', () => showScreen('chat'));
@@ -800,7 +881,7 @@ function startApp() {
       try {
         const codes = await detector.detect(video);
         for (const c of codes) {
-          const r = parseHearthURI(c.rawValue);
+          const r = parsePairLink(c.rawValue);
           if (r.ok) {
             $('in-server').value = r.server;
             $('in-code').value = r.code;
@@ -823,13 +904,21 @@ function startApp() {
 
   // --- запуск ---
 
-  const saved = store.load();
-  if (saved && saved.token) {
-    state.rec = saved;
-    showScreen('chat');
-    setStatus('подключение…');
-    connect(saved);
+  // Hearth v1, этап 6: сканирование QR открывает приложение с #code=*** —
+  // авто-сопряжение одним сканированием; без фрагмента — обычный сценарий
+  // (сохранённая учётка или ручное сопряжение).
+  const hashCode = extractHashParam(location.hash, 'code');
+  if (hashCode) {
+    autoPair(hashCode);
   } else {
-    showScreen('pair');
+    const saved = store.load();
+    if (saved && saved.token) {
+      state.rec = saved;
+      showScreen('chat');
+      setStatus('подключение…');
+      connect(saved);
+    } else {
+      showScreen('pair');
+    }
   }
 }

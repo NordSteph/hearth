@@ -248,6 +248,46 @@ func TestServerPage_PWALinkAndTunnel(t *testing.T) {
 	}
 }
 
+// TestServerPage_QRGating — Hearth v1, этап 6: пока туннель не готов,
+// QR на серверной странице скрыт (показана подсказка); когда туннель
+// вышел в online — QR показан, подсказка скрыта.
+func TestServerPage_QRGating(t *testing.T) {
+	env := newTestEnv(t)
+	resp := postJSON(t, env, "/api/pair-code/new", nil, env.token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new code: status = %d, want 200", resp.StatusCode)
+	}
+	var out struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	resp.Body.Close()
+	if out.Code == "" {
+		t.Fatal("empty code")
+	}
+	// Туннеля нет: QR-блок скрыт, подсказка видима.
+	_, body := get(t, env, "/")
+	if !strings.Contains(body, `data-code="`+out.Code+`" hidden>`) {
+		t.Errorf("page: qr-block not hidden without tunnel")
+	}
+	if !strings.Contains(body, `id="qr-waiting">`) {
+		t.Errorf("page: qr-waiting hint not visible without tunnel")
+	}
+	// Туннель online: QR-блок показан, подсказка скрыта.
+	env.web.SetTunnelStatus(func() TunnelStatus {
+		return TunnelStatus{Status: "online", URL: "https://abc-xyz.trycloudflare.com"}
+	})
+	_, body = get(t, env, "/")
+	if !strings.Contains(body, `data-code="`+out.Code+`">`) {
+		t.Errorf("page: qr-block not shown with tunnel")
+	}
+	if !strings.Contains(body, `id="qr-waiting" hidden>`) {
+		t.Errorf("page: qr-waiting hint not hidden with tunnel")
+	}
+}
+
 func TestQR(t *testing.T) {
 	env := newTestEnv(t)
 	// Without an active code the endpoint must refuse (holder is empty).
@@ -255,7 +295,7 @@ func TestQR(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("unknown code: status = %d, want 400", resp.StatusCode)
 	}
-	// Generate a code through the owner API; the PNG must then render.
+	// Generate a code through the owner API.
 	resp = postJSON(t, env, "/api/pair-code/new", nil, env.token)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("new code: status = %d, want 200", resp.StatusCode)
@@ -271,6 +311,16 @@ func TestQR(t *testing.T) {
 		t.Fatal("empty code")
 	}
 	qrPath := "/qr.png?code=" + url.QueryEscape(out.Code)
+	// Hearth v1, этап 6: пока туннель не готов, QR не показывается —
+	// endpoint отказывает 503, даже если код активен.
+	resp, _ = get(t, env, qrPath)
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("tunnel not ready: status = %d, want 503", resp.StatusCode)
+	}
+	// Туннель вышел в online: QR строится из внешнего https-адреса.
+	env.web.SetTunnelStatus(func() TunnelStatus {
+		return TunnelStatus{Status: "online", URL: "https://abc-xyz.trycloudflare.com"}
+	})
 	resp, body := get(t, env, qrPath)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
@@ -281,16 +331,17 @@ func TestQR(t *testing.T) {
 	if len(body) < 8 || body[0] != 0x89 || body[1] != 'P' || body[2] != 'N' || body[3] != 'G' {
 		t.Errorf("body is not a PNG (first bytes %x)", []byte(body[:min(len(body), 8)]))
 	}
-	// The QR content must be hearth://<host:port>#<code> — encode it again
-	// and compare PNG bytes for equality.
-	want, err := qrPNG("hearth://127.0.0.1:8787#" + out.Code)
+	// Контент QR (этап 6): https://<адрес>/app#code=*** — кодируем
+	// заново и сравниваем PNG байт-в-байт.
+	wantContent := "https://abc-xyz.trycloudflare.com/app#code=" + out.Code
+	want, err := qrPNG(wantContent)
 	if err != nil {
 		t.Fatalf("qrPNG: %v", err)
 	}
 	if body != string(want) {
-		t.Errorf("QR PNG does not match hearth://127.0.0.1:8787#%s", out.Code)
+		t.Errorf("QR PNG does not match %s", wantContent)
 	}
-	// A different, non-held code must not be accepted.
+	// Чужой код не принимается — проверка кода идёт раньше гейта туннеля.
 	resp, _ = get(t, env, "/qr.png?code=stale-code")
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Errorf("stale code: status = %d, want 400", resp.StatusCode)
