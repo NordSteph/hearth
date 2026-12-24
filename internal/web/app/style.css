@@ -122,3 +122,17 @@ nav#tabs {
   border-top: 1px solid #2c3038;
 }
 nav#tabs button { flex: 0 1 10rem; }
+
+/* Карточки контроля (Hearth v1, этап 5) */
+#controls { display: flex; flex-direction: column; gap: .5rem; padding: .3rem 0; }
+.control-card {
+  background: #1e2126;
+  border: 1px solid #3a3f4a;
+  border-radius: 8px;
+  padding: .6rem .7rem;
+}
+.control-card .role { display: block; font-size: .7rem; color: #9aa0a6; margin-bottom: .3rem; }
+.control-body { white-space: pre-wrap; word-wrap: break-word; margin-bottom: .4rem; }
+.control-actions { display: flex; gap: .4rem; flex-wrap: wrap; }
+button.danger { background: #5b2d2d; }
+button.danger:hover { background: #7a3a3a; }

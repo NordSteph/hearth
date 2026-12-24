@@ -139,7 +139,10 @@ export function resolveTunnelURL(currentServer, msgURL) {
 
 // Представление клиента: агенты, сессии, стенограмма, активный поток чата.
 export function initialView() {
-  return { agents: [], sessions: [], messages: [], stream: null, sessionId: null, agentId: null };
+  return {
+    agents: [], sessions: [], messages: [], controls: [],
+    stream: null, sessionId: null, agentId: null,
+  };
 }
 
 // Нужен ли перечитывании истории открытой сессии после переподключения
@@ -180,6 +183,7 @@ export function applyServerMessage(view, msg) {
       return {
         ...view,
         messages: chrono,
+        controls: [],
         stream: null,
         sessionId: msg.session_id || view.sessionId,
       };
@@ -209,11 +213,15 @@ export function applyServerMessage(view, msg) {
       if (last && last.role === 'assistant' && !last.done) {
         messages[messages.length - 1] = { ...last, done: true };
       }
+      // Ход этой сессии завершён: её карточки контроля устарели (шлюз должен
+      // прислать settled; это страховка от пропущенного события).
+      const sid = msg.session_id || view.sessionId;
       return {
         ...view,
         messages,
+        controls: (view.controls || []).filter((ct) => ct.session_id !== sid),
         stream: null,
-        sessionId: msg.session_id || view.sessionId,
+        sessionId: sid,
       };
     }
 
@@ -222,9 +230,74 @@ export function applyServerMessage(view, msg) {
       return {
         ...view,
         messages: view.messages.concat([{ role: 'error', text: String(msg.error || 'ошибка запроса') }]),
+        controls: [],
         stream: null,
       };
     }
+
+    // --- Hearth v1, этап 5 «Подтверждения и остановка» ---
+
+    case 'approval.request':
+      return {
+        ...view,
+        controls: (view.controls || []).concat([{
+          kind: 'approval',
+          session_id: msg.session_id || view.sessionId,
+          prompt_id: msg.prompt_id,
+          generation: msg.execution_generation,
+          command: msg.command,
+          description: msg.description,
+          choices: msg.choices || [],
+        }]),
+      };
+
+    case 'clarify.request':
+      return {
+        ...view,
+        controls: (view.controls || []).concat([{
+          kind: 'clarify',
+          session_id: msg.session_id || view.sessionId,
+          prompt_id: msg.prompt_id,
+          generation: msg.execution_generation,
+          question: msg.question,
+          choices: msg.choices || [],
+          multi_select: !!msg.multi_select,
+        }]),
+      };
+
+    case 'approval.settled':
+    case 'clarify.settled': {
+      const kind = msg.type === 'approval.settled' ? 'approval' : 'clarify';
+      return {
+        ...view,
+        controls: (view.controls || []).filter(
+          (ct) => !(ct.kind === kind && ct.prompt_id === msg.prompt_id)
+        ),
+      };
+    }
+
+    case 'task.err':
+      return {
+        ...view,
+        messages: view.messages.concat([{
+          role: 'error',
+          text: 'Ошибка остановки задачи: ' + (msg.error || 'неизвестная ошибка'),
+        }]),
+      };
+
+    case 'prompt.err':
+      return {
+        ...view,
+        messages: view.messages.concat([{
+          role: 'error',
+          text: 'Ошибка ответа на запрос: ' + (msg.error || 'неизвестная ошибка'),
+        }]),
+      };
+
+    case 'task.ok':
+    case 'prompt.ok':
+      // Ack: карточку убирает settled-событие, а не подтверждение отправки.
+      return view;
 
     default:
       return view;
@@ -412,6 +485,17 @@ function startApp() {
         break;
       }
 
+      case 'approval.request':
+      case 'clarify.request':
+      case 'approval.settled':
+      case 'clarify.settled':
+      case 'task.err':
+      case 'prompt.err':
+        // Hearth v1, этап 5: карточки контроля и ошибки ack'ов.
+        state.view = applyServerMessage(state.view, msg);
+        renderMessages();
+        break;
+
       default:
         // device.revoke.* и прочие — в PWA не отображаются.
         break;
@@ -470,6 +554,74 @@ function startApp() {
       box.appendChild(div);
     }
     box.scrollTop = box.scrollHeight;
+    renderControls();
+    // Кнопка «Остановить» видна, пока открыт поток чата (Hearth v1, этап 5).
+    $('btn-stop').hidden = !state.view.stream;
+  }
+
+  // Карточки контроля (Hearth v1, этап 5): подтверждение действия — кнопки
+  // каждого варианта ответа; вопрос агента — с пометкой «ответьте на ПК»
+  // (v1 не отвечает на вопросы с телефона).
+  function renderControls() {
+    const box = $('controls');
+    box.innerHTML = '';
+    const controls = state.view.controls || [];
+    box.hidden = controls.length === 0;
+    for (const ct of controls) {
+      const card = document.createElement('div');
+      card.className = 'control-card';
+      const head = document.createElement('div');
+      head.className = 'role';
+      head.textContent = ct.kind === 'approval'
+        ? 'Подтверждение действия'
+        : 'Вопрос агента';
+      card.appendChild(head);
+      if (ct.kind === 'approval') {
+        const body = document.createElement('div');
+        body.className = 'control-body';
+        body.textContent = ct.command
+          ? ct.command + (ct.description ? ' — ' + ct.description : '')
+          : ct.description;
+        card.appendChild(body);
+        const actions = document.createElement('div');
+        actions.className = 'control-actions';
+        for (const ch of ct.choices || []) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = ch === 'deny' ? 'secondary danger' : 'secondary';
+          btn.textContent = ch;
+          btn.addEventListener('click', () => {
+            send({
+              type: 'approval.respond',
+              req_id: nextReqId(),
+              agent: state.view.agentId || $('agent-select').value,
+              session_id: ct.session_id,
+              prompt_id: ct.prompt_id,
+              execution_generation: ct.generation,
+              choice: ch,
+            });
+          });
+          actions.appendChild(btn);
+        }
+        card.appendChild(actions);
+      } else {
+        const body = document.createElement('div');
+        body.className = 'control-body';
+        body.textContent = ct.question || '';
+        card.appendChild(body);
+        if ((ct.choices || []).length) {
+          const opts = document.createElement('div');
+          opts.className = 'muted';
+          opts.textContent = 'Варианты: ' + ct.choices.join(', ');
+          card.appendChild(opts);
+        }
+        const note = document.createElement('div');
+        note.className = 'muted';
+        note.textContent = 'Ответьте на ПК — с телефона v1 не отвечает на вопросы.';
+        card.appendChild(note);
+      }
+      box.appendChild(card);
+    }
   }
 
   function renderSessions() {
@@ -591,6 +743,19 @@ function startApp() {
     $('chat-input').value = '';
     renderMessages();
     send({ type: 'chat.send', req_id: reqId, agent, session_id: state.view.sessionId || '', text });
+  });
+
+  // Остановка задачи (Hearth v1, этап 5): task.stop прерывает текущий ход
+  // агента. Кнопка видна, пока открыт поток чата (см. renderMessages).
+  $('btn-stop').addEventListener('click', () => {
+    const agent = state.view.agentId || $('agent-select').value;
+    if (!agent) return;
+    send({
+      type: 'task.stop',
+      req_id: nextReqId(),
+      agent,
+      session_id: state.view.sessionId || '',
+    });
   });
 
   $('btn-new-chat').addEventListener('click', () => {
