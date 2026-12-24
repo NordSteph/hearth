@@ -74,20 +74,25 @@ func buildDaemon(t *testing.T) string {
 }
 
 type daemon struct {
-	cmd  *exec.Cmd
-	url  string
-	logs *bytes.Buffer
+	cmd      *exec.Cmd
+	url      string
+	adminURL string // админский листенер (127.0.0.1): страница, код, QR, мастер
+	logs     *bytes.Buffer
 }
 
-func startDaemon(t *testing.T, bin, dataDir string, port int) *daemon {
+func startDaemon(t *testing.T, bin, dataDir string, port, adminPort int) *daemon {
 	t.Helper()
 
-	// Pre-write config.json so ListenAddr comes from the test, not the
-	// 127.0.0.1:8787 default.
+	// Pre-write config.json so ListenAddr/AdminListenAddr come from the
+	// test, not the 127.0.0.1:8787/8788 defaults. С Hearth v1 этап 2
+	// («Безопасность») админская страница, код сопряжения, QR и мастер
+	// живут на отдельном loopback-админском листенере; публичный отдаёт
+	// только /healthz, /ws и /app.
 	cfg := map[string]any{
-		"listen_addr": fmt.Sprintf("127.0.0.1:%d", port),
-		"data_dir":    dataDir,
-		"adapters":    []string{"mock"},
+		"listen_addr":       fmt.Sprintf("127.0.0.1:%d", port),
+		"admin_listen_addr": fmt.Sprintf("127.0.0.1:%d", adminPort),
+		"data_dir":          dataDir,
+		"adapters":          []string{"mock"},
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
@@ -106,19 +111,28 @@ func startDaemon(t *testing.T, bin, dataDir string, port int) *daemon {
 	}
 
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	adminBase := fmt.Sprintf("http://127.0.0.1:%d", adminPort)
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		resp, err := http.Get(base + "/healthz") //nolint:bodyclose
 		if err == nil {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				t.Cleanup(func() {
-					if cmd.Process != nil {
-						_ = cmd.Process.Kill()
-						_ = cmd.Wait()
+				// Админский листенер поднимается вместе с публичным; ждём и
+				// его, пока страница с кодом сопряжения не начнёт отдаваться.
+				are, aerr := http.Get(adminBase + "/") //nolint:bodyclose
+				if aerr == nil {
+					_ = are.Body.Close()
+					if are.StatusCode == http.StatusOK {
+						t.Cleanup(func() {
+							if cmd.Process != nil {
+								_ = cmd.Process.Kill()
+								_ = cmd.Wait()
+							}
+						})
+						return &daemon{cmd: cmd, url: base, adminURL: adminBase, logs: logs}
 					}
-				})
-				return &daemon{cmd: cmd, url: base, logs: logs}
+				}
 			}
 		}
 		if time.Now().After(deadline) {
@@ -146,7 +160,11 @@ func (d *daemon) kill(t *testing.T) {
 func wsDial(t *testing.T, base string, port int) *websocket.Conn {
 	t.Helper()
 	u := fmt.Sprintf("ws://127.0.0.1:%d/ws", port)
-	conn, _, err := websocket.DefaultDialer.Dial(u, nil)
+	// Hearth v1, этап 2: hub.checkOrigin требует заголовок Origin —
+	// собственный loopback-адрес публичного порта демона.
+	hdr := http.Header{}
+	hdr.Set("Origin", fmt.Sprintf("http://127.0.0.1:%d", port))
+	conn, _, err := websocket.DefaultDialer.Dial(u, hdr)
 	if err != nil {
 		t.Fatalf("dial %s: %v", u, err)
 	}
@@ -222,12 +240,15 @@ func postJSON(t *testing.T, base, path, token string, body any) (int, map[string
 func TestE2E_PairChatRestart(t *testing.T) {
 	dataDir := t.TempDir()
 	port := freePort(t)
+	adminPort := freePort(t)
 	bin := buildDaemon(t)
 
-	// 1. First launch: the page must show a bootstrap owner pair code.
-	d1 := startDaemon(t, bin, dataDir, port)
+	// 1. First launch: the admin page must show a bootstrap owner pair code.
+	// С этапа 2 страница и код живут на админском листенере (127.0.0.1),
+	// не на публичном — поэтому запрос идёт в d1.adminURL.
+	d1 := startDaemon(t, bin, dataDir, port, adminPort)
 
-	pageResp, err := http.Get(d1.url + "/") //nolint:bodyclose
+	pageResp, err := http.Get(d1.adminURL + "/") //nolint:bodyclose
 	if err != nil {
 		t.Fatalf("GET /: %v", err)
 	}
@@ -316,7 +337,7 @@ chatDone:
 
 	// 5. Kill the process, restart with the SAME data dir.
 	d1.kill(t)
-	d2 := startDaemon(t, bin, dataDir, port)
+	d2 := startDaemon(t, bin, dataDir, port, adminPort)
 
 	// 6. Same token must still authenticate (owner).
 	conn2 := wsDial(t, d2.url, port)
@@ -342,8 +363,9 @@ chatDone:
 	sendJSON(t, conn2, map[string]any{"type": "sessions.list", "req_id": "s2", "agent": "mock"})
 	expectType(t, conn2, "sessions.list")
 
-	// 9. A new pair code can be created with the owner token.
-	status, out := postJSON(t, d2.url, "/api/pair-code/new", token, nil)
+	// 9. A new pair code can be created with the owner token. Эндпоинт кода
+	// сопряжения — на админском листенере (этап 2), не на публичном.
+	status, out := postJSON(t, d2.adminURL, "/api/pair-code/new", token, nil)
 	if status != http.StatusOK {
 		t.Fatalf("POST /api/pair-code/new: status %d, body %v", status, out)
 	}
