@@ -141,8 +141,10 @@ export function beginChat(view, reqId, text) {
 
 // applyServerMessage — чистая функция: применяет одно серверное
 // сообщение к представлению. Дельты со старым req_id игнорируются;
-// history.messages приходит от сервера «сначала новые» и разворачивается
-// хронологически. Неизвестные типы возвращают представление без изменений.
+// history.messages приходит от сервера хронологически (сначала старые —
+// тот же порядок, в котором сообщения лежат в сторе и в транскрипте
+// Hermes) и отображается как есть: старые сверху. Неизвестные типы
+// возвращают представление без изменений.
 export function applyServerMessage(view, msg) {
   switch (msg && msg.type) {
     case 'agents.list':
@@ -154,8 +156,6 @@ export function applyServerMessage(view, msg) {
 
     case 'history.messages': {
       const chrono = (msg.messages || [])
-        .slice()
-        .reverse()
         .map((m) => ({ role: m.role, text: m.text }));
       return {
         ...view,
@@ -461,15 +461,15 @@ function startApp() {
       meta.textContent = s.updated_at || s.created_at || '';
       li.appendChild(title);
       li.appendChild(meta);
-      li.addEventListener('click', () => openSession(s.id));
+      li.addEventListener('click', () => openSession(s.id, $('agent-select').value));
       list.appendChild(li);
     }
   }
 
-  function openSession(sessionId) {
+  function openSession(sessionId, agentId) {
     state.view = { ...state.view, sessionId, messages: [], stream: null };
     renderMessages();
-    send({ type: 'history.messages', req_id: nextReqId(), session_id: sessionId });
+    send({ type: 'history.messages', req_id: nextReqId(), session_id: sessionId, agent: agentId });
     showScreen('chat');
   }
 
@@ -521,6 +521,15 @@ function startApp() {
 
   $('tab-chat').addEventListener('click', () => showScreen('chat'));
   $('tab-sessions').addEventListener('click', () => showScreen('sessions'));
+
+  // Смена агента: открытая сессия принадлежит другому агенту, поэтому
+  // открываем новый чат и перечитываем список сессий нового агента.
+  $('agent-select').addEventListener('change', () => {
+    state.view = { ...initialView(), agents: state.view.agents };
+    $('chat-err').hidden = true;
+    renderMessages();
+    requestSessions($('agent-select').value);
+  });
 
   // --- отправка сообщения и новый чат (задача 4) -----------------------------
 
