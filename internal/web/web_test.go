@@ -248,6 +248,46 @@ func TestServerPage_PWALinkAndTunnel(t *testing.T) {
 	}
 }
 
+// TestServerPage_QRGating — Hearth v1, этап 6: пока туннель не готов,
+// QR на серверной странице скрыт (показана подсказка); когда туннель
+// вышел в online — QR показан, подсказка скрыта.
+func TestServerPage_QRGating(t *testing.T) {
+	env := newTestEnv(t)
+	resp := postJSON(t, env, "/api/pair-code/new", nil, env.token)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("new code: status = %d, want 200", resp.StatusCode)
+	}
+	var out struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	resp.Body.Close()
+	if out.Code == "" {
+		t.Fatal("empty code")
+	}
+	// Туннеля нет: QR-блок скрыт, подсказка видима.
+	_, body := get(t, env, "/")
+	if !strings.Contains(body, `data-code="`+out.Code+`" hidden>`) {
+		t.Errorf("page: qr-block not hidden without tunnel")
+	}
+	if !strings.Contains(body, `id="qr-waiting">`) {
+		t.Errorf("page: qr-waiting hint not visible without tunnel")
+	}
+	// Туннель online: QR-блок показан, подсказка скрыта.
+	env.web.SetTunnelStatus(func() TunnelStatus {
+		return TunnelStatus{Status: "online", URL: "https://abc-xyz.trycloudflare.com"}
+	})
+	_, body = get(t, env, "/")
+	if !strings.Contains(body, `data-code="`+out.Code+`">`) {
+		t.Errorf("page: qr-block not shown with tunnel")
+	}
+	if !strings.Contains(body, `id="qr-waiting" hidden>`) {
+		t.Errorf("page: qr-waiting hint not hidden with tunnel")
+	}
+}
+
 func TestQR(t *testing.T) {
 	env := newTestEnv(t)
 	// Without an active code the endpoint must refuse (holder is empty).

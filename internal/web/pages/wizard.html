@@ -140,16 +140,22 @@
 
   function renderState(s) {
     state = s;
-    // Шаг 4: код, QR и адрес.
+    // Шаг 4: код, QR и адрес. Hearth v1, этап 6: QR показывается только
+    // когда туннель готов; до этого — подсказка, код можно ввести вручную.
+    var tunnelURL = s.tunnel && s.tunnel.url;
     if (s.code) {
-      $('qrBox').style.display = '';
-      $('qrImg').src = s.qr_url;
       $('codeBox').textContent = s.code;
-      $('codeHint').textContent = 'Код действует около 5 минут и одноразовый.';
+      if (tunnelURL) {
+        $('qrBox').style.display = '';
+        $('qrImg').src = s.qr_url + (s.qr_url.indexOf('?') >= 0 ? '&' : '?') + 't=' + Date.now();
+        $('codeHint').textContent = 'Код действует около 5 минут и одноразовый. Наведите камеру телефона на QR.';
+      } else {
+        $('qrBox').style.display = 'none';
+        $('codeHint').textContent = 'Код действует около 5 минут и одноразовый. QR появится, когда туннель выйдет в online.';
+      }
     } else {
       $('codeHint').textContent = 'Код недействителен — обновите страницу или создайте новый на серверной странице.';
     }
-    var tunnelURL = s.tunnel && s.tunnel.url;
     $('urlBox').textContent = tunnelURL || s.local_url || '';
     if (s.tunnel && s.tunnel.status === 'online') {
       $('consentStatus').textContent = 'Туннель активен: ' + tunnelURL;
@@ -216,6 +222,9 @@
   });
 
   load();
+  // Hearth v1, этап 6: опрос состояния — QR появится сам, когда туннель
+  // выйдет в online (адрес может быть готов не сразу после согласия).
+  setInterval(load, 3000);
 })();
 </script>
 </body>

@@ -30,7 +30,7 @@
   <span class="muted">— чат и история с телефона или ноутбука из любой точки мира</span>
 </p>
 <p class="row">
-  {{if .TunnelURL}}Адрес туннеля: <span class="code" style="font-size:1rem;letter-spacing:0">{{.TunnelURL}}</span>{{else}}<span class="muted">Туннель не запущен</span>{{end}}
+  {{if .TunnelURL}}Адрес туннеля: <span class="code" id="tunnel-addr" style="font-size:1rem;letter-spacing:0">{{.TunnelURL}}</span>{{else}}<span class="muted" id="tunnel-addr" data-empty="1">Туннель не запущен</span>{{end}}
 </p>
 
 <div class="row">
@@ -71,7 +71,8 @@
 {{if .Code}}
   <p class="row">Активный код: <span class="code">{{.Code}}</span></p>
   <p class="row muted">действует до {{.ExpiresAt}}</p>
-  <p class="row"><img src="{{.QRURL}}" alt="QR-код сопряжения" width="256" height="256"></p>
+  <p class="row muted" id="qr-waiting"{{if .TunnelURL}} hidden{{end}}>QR-код появится, когда туннель выйдет в online.</p>
+  <div class="row" id="qr-block" data-code="{{.Code}}"{{if not .TunnelURL}} hidden{{end}}><img id="qr-img" src="{{.QRURL}}" alt="QR-код сопряжения" width="256" height="256"></div>
 {{else}}
   <p class="row muted" id="no-code">Нет активного кода — нажмите «новый код».</p>
 {{end}}
@@ -108,17 +109,53 @@ document.addEventListener("click", function (ev) {
     setMsg(res.body.error || ("ошибка HTTP " + res.status), "err");
   });
 });
+var lastTunnelURL = "";
+try {
+  var addrEl = document.getElementById("tunnel-addr");
+  if (addrEl && !addrEl.getAttribute("data-empty")) lastTunnelURL = addrEl.textContent;
+} catch (e) {}
+// Hearth v1, этап 6: при смене адреса туннеля обновляем адрес и показываем
+// свежий QR (кэш-бастер, чтобы браузер не показал старый код).
+function applyTunnelURL(tu) {
+  if (!tu || tu === lastTunnelURL) return;
+  lastTunnelURL = tu;
+  var addrEl = document.getElementById("tunnel-addr");
+  if (addrEl) {
+    if (addrEl.getAttribute("data-empty")) {
+      var ns = document.createElement("span");
+      ns.className = "code";
+      ns.id = "tunnel-addr";
+      ns.style.cssText = "font-size:1rem;letter-spacing:0";
+      ns.textContent = tu;
+      addrEl.replaceWith(ns);
+    } else {
+      addrEl.textContent = tu;
+    }
+  }
+  var block = document.getElementById("qr-block");
+  var img = document.getElementById("qr-img");
+  var wait = document.getElementById("qr-waiting");
+  if (block && img) {
+    var base = img.getAttribute("src").split("&t=")[0];
+    img.setAttribute("src", base + "&t=" + Date.now());
+    block.hidden = false;
+    if (wait) wait.hidden = true;
+  }
+}
 function pollState() {
   var token = getToken();
   if (!token) return;
   fetch("/api/server/state", { headers: { "Authorization": "Bearer " + token } })
     .then(function (r) { return r.ok ? r.json() : null; })
     .then(function (j) {
-      if (!j || !j.agents) return;
-      j.agents.forEach(function (a) {
-        var cell = document.querySelector('[data-status="' + a.id + '"]');
-        if (cell) cell.textContent = a.status;
-      });
+      if (!j) return;
+      if (j.agents) {
+        j.agents.forEach(function (a) {
+          var cell = document.querySelector('[data-status="' + a.id + '"]');
+          if (cell) cell.textContent = a.status;
+        });
+      }
+      if (j.tunnel && j.tunnel.url) applyTunnelURL(j.tunnel.url);
     })
     .catch(function () {});
 }
