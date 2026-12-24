@@ -4,7 +4,7 @@
 // /ws и /api/* (живые данные и токены — никогда не кэшируются).
 'use strict';
 
-const CACHE = 'hearth-shell-v2';
+const CACHE = 'hearth-shell-v3';
 
 // Shell-ресурсы, кэшируемые при установке.
 const SHELL = [
