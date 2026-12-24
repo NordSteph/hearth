@@ -90,6 +90,22 @@ type Process interface {
 type ExecLauncher struct {
 	// Bin is the cloudflared executable path or name. Defaults to "cloudflared".
 	Bin string
+	// Protocol optionally forces the cloudflared connector protocol (for
+	// example "http2"). Empty leaves cloudflared's default (auto). On
+	// networks that break sustained QUIC/UDP streams, "http2" (TCP) keeps
+	// the connector connected instead of flapping.
+	Protocol string
+}
+
+// tunnelArgs builds the cloudflared quick-tunnel command-line arguments. A
+// non-empty protocol is passed explicitly via --protocol; an empty one leaves
+// cloudflared's default protocol selection in place.
+func tunnelArgs(targetURL, protocol string) []string {
+	args := []string{"tunnel", "--url", targetURL}
+	if protocol != "" {
+		args = append(args, "--protocol", protocol)
+	}
+	return args
 }
 
 func (l ExecLauncher) Launch(ctx context.Context, targetURL string, onURL func(string)) (Process, error) {
@@ -97,7 +113,7 @@ func (l ExecLauncher) Launch(ctx context.Context, targetURL string, onURL func(s
 	if bin == "" {
 		bin = "cloudflared"
 	}
-	cmd := exec.CommandContext(ctx, bin, "tunnel", "--url", targetURL)
+	cmd := exec.CommandContext(ctx, bin, tunnelArgs(targetURL, l.Protocol)...)
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return nil, fmt.Errorf("tunnel: stderr pipe: %w", err)

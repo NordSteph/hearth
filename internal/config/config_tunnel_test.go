@@ -46,6 +46,20 @@ func TestLoad_TunnelSectionParsed(t *testing.T) {
 	}
 }
 
+func TestLoad_TunnelProtocolAccepted(t *testing.T) {
+	// protocol — настраиваемый параметр cloudflared (http2 на сетях, где
+	// sustained-QUIC-стримы рвутся). Парсер обязан принять поле и пробросить
+	// значение в TunnelConfig.Protocol.
+	writeConfigFile(t, `{"tunnel": {"enabled": true, "protocol": "http2"}}`)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load with tunnel.protocol must succeed: %v", err)
+	}
+	if cfg.Tunnel.Protocol != "http2" {
+		t.Errorf("Tunnel.Protocol = %q, want %q", cfg.Tunnel.Protocol, "http2")
+	}
+}
+
 func TestLoad_TunnelOldConfigStillLoads(t *testing.T) {
 	// Конфиг фаз 1–2 без секции tunnel: парсится, туннель выключен.
 	writeConfigFile(t, `{"listen_addr": "127.0.0.1:8787", "adapters": [{"type": "mock"}]}`)

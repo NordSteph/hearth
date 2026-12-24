@@ -121,7 +121,7 @@ func startTunnelWithHook(cfg *config.Config, logf func(format string, args ...an
 		}
 
 		mgrOpts := append([]tunnel.Option{
-			tunnel.WithLauncher(tunnel.ExecLauncher{Bin: binPath}),
+			tunnel.WithLauncher(tunnel.ExecLauncher{Bin: binPath, Protocol: cfg.Tunnel.Protocol}),
 			// Состояние туннеля (URL + pid) — для переподдержания после
 			// рестарта демона: живой «осиротевший» cloudflared переживает
 			// перезапуск вместе со своим trycloudflare-URL (фаза 3, задача 3).

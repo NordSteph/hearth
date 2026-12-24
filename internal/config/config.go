@@ -81,6 +81,11 @@ type TunnelConfig struct {
 	// public tunnel URL on the local network ("HEARTH1 <url>", phase-3
 	// task 4). Default 51821; validated even while the tunnel is disabled.
 	BeaconPort int `json:"beacon_port,omitempty"`
+	// Protocol optionally forces the cloudflared connector protocol (for
+	// example "http2"). Empty leaves cloudflared's default (auto). Networks
+	// that break sustained QUIC/UDP streams need "http2" to keep the tunnel
+	// connected; see internal/tunnel.ExecLauncher.
+	Protocol string `json:"protocol,omitempty"`
 }
 
 // Config is the on-disk hearthd configuration.
@@ -216,6 +221,7 @@ var tunnelFields = map[string]bool{
 	"bin_path":    true,
 	"local_port":  true,
 	"beacon_port": true,
+	"protocol":    true,
 }
 
 // parseTunnel decodes the raw "tunnel" value. A missing or null section is
@@ -232,7 +238,7 @@ func parseTunnel(raw json.RawMessage) (TunnelConfig, error) {
 	}
 	for k := range fields {
 		if !tunnelFields[k] {
-			return TunnelConfig{}, fmt.Errorf("tunnel: unknown field %q (allowed: enabled, bin_path, local_port, beacon_port)", k)
+			return TunnelConfig{}, fmt.Errorf("tunnel: unknown field %q (allowed: enabled, bin_path, local_port, beacon_port, protocol)", k)
 		}
 	}
 	var tc TunnelConfig
