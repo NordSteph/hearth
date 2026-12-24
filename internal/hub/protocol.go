@@ -19,6 +19,9 @@ import "time"
 //	device.revoke{req_id,device_id} (owner enforced by pairing.Revoke)
 //	history.sessions{req_id,agent}                  (rev v1.1, phase 4: store history)
 //	history.messages{req_id,session_id,limit?}      (rev v1.1, phase 4: store transcript)
+//	task.stop{req_id,agent,session_id}              (Hearth v1, stage 5: stop the task)
+//	approval.respond{req_id,agent,session_id,prompt_id,execution_generation,choice}
+//	clarify.respond{req_id,agent,session_id,prompt_id,execution_generation,answer}
 //
 // Server -> Client:
 //
@@ -39,6 +42,14 @@ import "time"
 //	history.sessions{req_id,agent,sessions:[{id,title,created_at}]}   (rev v1.1)
 //	history.messages{req_id,session_id,messages:[{role,text,created_at}]} (rev v1.1)
 //	history.err{req_id,error}                        (rev v1.1: store read failure)
+//	task.ok{req_id,session_id}                      (Hearth v1, stage 5)
+//	task.err{req_id,error}
+//	prompt.ok{req_id,session_id,prompt_id}
+//	prompt.err{req_id,error}
+//	approval.request{session_id,prompt_id,execution_generation,command,description,choices}
+//	clarify.request{session_id,prompt_id,execution_generation,question,choices,multi_select}
+//	approval.settled{session_id,prompt_id,execution_generation}
+//	clarify.settled{session_id,prompt_id,execution_generation}
 
 // Message type strings (both directions; inbound and outbound types with
 // the same name, e.g. agents.list, share the constant).
@@ -53,6 +64,10 @@ const (
 	msgDeviceRevoke    = "device.revoke"
 	msgHistorySessions = "history.sessions"
 	msgHistoryMessages = "history.messages"
+	// Hearth v1, stage 5: runtime task control.
+	msgTaskStop        = "task.stop"
+	msgApprovalRespond = "approval.respond"
+	msgClarifyRespond  = "clarify.respond"
 
 	// Outbound.
 	msgPairOK          = "pair.ok"
@@ -67,6 +82,15 @@ const (
 	msgServerURL       = "server.url"
 	msgTunnelURL       = "tunnel.url"
 	msgHistoryErr      = "history.err"
+	// Hearth v1, stage 5: control acks and forwarded gateway events.
+	msgTaskOK          = "task.ok"
+	msgTaskErr         = "task.err"
+	msgPromptOK        = "prompt.ok"
+	msgPromptErr       = "prompt.err"
+	msgApprovalRequest = "approval.request"
+	msgApprovalSettled = "approval.settled"
+	msgClarifyRequest  = "clarify.request"
+	msgClarifySettled  = "clarify.settled"
 )
 
 // envelope is the union of all inbound message fields; the "type" field
@@ -83,6 +107,11 @@ type envelope struct {
 	DeviceID   string `json:"device_id"`
 	// Limit is history.messages only: <= 0 means all messages.
 	Limit int `json:"limit"`
+	// Hearth v1, stage 5: approval/clarify response fields.
+	PromptID   string `json:"prompt_id"`
+	Generation int    `json:"execution_generation"`
+	Choice     string `json:"choice"`
+	Answer     string `json:"answer"`
 }
 
 // pairOKMsg is sent after a successful pair: the plaintext token is
@@ -250,4 +279,70 @@ type historyErrMsg struct {
 	Type  string `json:"type"`
 	ReqID string `json:"req_id"`
 	Error string `json:"error"`
+}
+
+// --- Hearth v1, stage 5: runtime task control ---
+
+// taskOKMsg confirms a successful task.stop.
+type taskOKMsg struct {
+	Type      string `json:"type"`
+	ReqID     string `json:"req_id"`
+	SessionID string `json:"session_id"`
+}
+
+// taskErrMsg reports a task.stop failure (unknown agent, agent without
+// TaskControl support, agent error).
+type taskErrMsg struct {
+	Type  string `json:"type"`
+	ReqID string `json:"req_id"`
+	Error string `json:"error"`
+}
+
+// promptOKMsg confirms a successful approval.respond or clarify.respond.
+type promptOKMsg struct {
+	Type      string `json:"type"`
+	ReqID     string `json:"req_id"`
+	SessionID string `json:"session_id"`
+	PromptID  string `json:"prompt_id"`
+}
+
+// promptErrMsg reports an approval/clarify response failure.
+type promptErrMsg struct {
+	Type  string `json:"type"`
+	ReqID string `json:"req_id"`
+	Error string `json:"error"`
+}
+
+// approvalRequestMsg forwards a pending approval prompt published by the
+// agent gateway mid-turn. Control messages carry no req_id: they belong to
+// the session's turn, not to one chat.send.
+type approvalRequestMsg struct {
+	Type        string   `json:"type"`
+	SessionID   string   `json:"session_id"`
+	PromptID    string   `json:"prompt_id"`
+	Generation  int      `json:"execution_generation"`
+	Command     string   `json:"command"`
+	Description string   `json:"description"`
+	Choices     []string `json:"choices"`
+}
+
+// clarifyRequestMsg forwards a pending clarification question published by
+// the agent gateway mid-turn.
+type clarifyRequestMsg struct {
+	Type        string   `json:"type"`
+	SessionID   string   `json:"session_id"`
+	PromptID    string   `json:"prompt_id"`
+	Generation  int      `json:"execution_generation"`
+	Question    string   `json:"question"`
+	Choices     []string `json:"choices"`
+	MultiSelect bool     `json:"multi_select"`
+}
+
+// controlSettledMsg reports that an approval or clarify prompt was
+// resolved (by any viewer of the session) or timed out.
+type controlSettledMsg struct {
+	Type       string `json:"type"`
+	SessionID  string `json:"session_id"`
+	PromptID   string `json:"prompt_id"`
+	Generation int    `json:"execution_generation"`
 }

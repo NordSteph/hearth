@@ -310,6 +310,12 @@ func (c *client) handle(ctx context.Context, data []byte) {
 		c.handleHistorySessions(ctx, m)
 	case msgHistoryMessages:
 		c.handleHistoryMessages(ctx, m)
+	case msgTaskStop:
+		c.handleTaskStop(ctx, m)
+	case msgApprovalRespond:
+		c.handleApprovalRespond(ctx, m)
+	case msgClarifyRespond:
+		c.handleClarifyRespond(ctx, m)
 	default:
 		// Unknown message types are ignored; the protocol is frozen.
 	}
@@ -514,6 +520,12 @@ func (c *client) startStream(ctx context.Context, agent adapter.Agent, agentSid,
 				}
 				return
 			}
+			// Hearth v1, stage 5: control-события шлются клиенту как
+			// отдельные сообщения (без req_id) и не попадают в историю.
+			if chunk.Control != nil {
+				c.sendControlEvent(chunk.Control, sid)
+				continue
+			}
 			sb.WriteString(chunk.Text)
 			c.sendJSON(chatDeltaMsg{
 				Type:      msgChatDelta,
@@ -528,6 +540,104 @@ func (c *client) startStream(ctx context.Context, agent adapter.Agent, agentSid,
 			}
 		}
 	}()
+}
+
+// handleTaskStop останавливает запущенную задачу сессии (Hearth v1,
+// этап 5). Агент должен реализовывать adapter.TaskControl; неизвестный
+// агент и агент без поддержки отвечают task.err.
+func (c *client) handleTaskStop(ctx context.Context, m envelope) {
+	agent, err := c.hub.cfg.Registry.Get(m.Agent)
+	if err != nil {
+		c.sendJSON(taskErrMsg{Type: msgTaskErr, ReqID: m.ReqID, Error: errAgentNotFound})
+		return
+	}
+	tc, ok := agent.(adapter.TaskControl)
+	if !ok {
+		c.sendJSON(taskErrMsg{Type: msgTaskErr, ReqID: m.ReqID, Error: "агент не поддерживает управление задачей: " + m.Agent})
+		return
+	}
+	if err := tc.InterruptTask(ctx, m.SessionID); err != nil {
+		c.sendJSON(taskErrMsg{Type: msgTaskErr, ReqID: m.ReqID, Error: err.Error()})
+		return
+	}
+	c.sendJSON(taskOKMsg{Type: msgTaskOK, ReqID: m.ReqID, SessionID: m.SessionID})
+}
+
+// handleApprovalRespond отвечает на ожидающее подтверждение (Hearth v1,
+// этап 5): choice обязан входить в choices события approval.request —
+// проверку выполняет шлюз агента, хаб передаёт параметры как есть.
+func (c *client) handleApprovalRespond(ctx context.Context, m envelope) {
+	agent, err := c.hub.cfg.Registry.Get(m.Agent)
+	if err != nil {
+		c.sendJSON(promptErrMsg{Type: msgPromptErr, ReqID: m.ReqID, Error: errAgentNotFound})
+		return
+	}
+	tc, ok := agent.(adapter.TaskControl)
+	if !ok {
+		c.sendJSON(promptErrMsg{Type: msgPromptErr, ReqID: m.ReqID, Error: "агент не поддерживает управление задачей: " + m.Agent})
+		return
+	}
+	if err := tc.RespondApproval(ctx, m.SessionID, m.Generation, m.PromptID, m.Choice); err != nil {
+		c.sendJSON(promptErrMsg{Type: msgPromptErr, ReqID: m.ReqID, Error: err.Error()})
+		return
+	}
+	c.sendJSON(promptOKMsg{Type: msgPromptOK, ReqID: m.ReqID, SessionID: m.SessionID, PromptID: m.PromptID})
+}
+
+// handleClarifyRespond отвечает на вопрос агента (Hearth v1, этап 5).
+// Пустой answer — документированный шлюзом «пропуск» и не ошибка.
+func (c *client) handleClarifyRespond(ctx context.Context, m envelope) {
+	agent, err := c.hub.cfg.Registry.Get(m.Agent)
+	if err != nil {
+		c.sendJSON(promptErrMsg{Type: msgPromptErr, ReqID: m.ReqID, Error: errAgentNotFound})
+		return
+	}
+	tc, ok := agent.(adapter.TaskControl)
+	if !ok {
+		c.sendJSON(promptErrMsg{Type: msgPromptErr, ReqID: m.ReqID, Error: "агент не поддерживает управление задачей: " + m.Agent})
+		return
+	}
+	if err := tc.RespondClarify(ctx, m.SessionID, m.Generation, m.PromptID, m.Answer); err != nil {
+		c.sendJSON(promptErrMsg{Type: msgPromptErr, ReqID: m.ReqID, Error: err.Error()})
+		return
+	}
+	c.sendJSON(promptOKMsg{Type: msgPromptOK, ReqID: m.ReqID, SessionID: m.SessionID, PromptID: m.PromptID})
+}
+
+// sendControlEvent форвардит одно control-событие адаптера клиенту
+// (Hearth v1, этап 5). Control-сообщения несут session_id стора и не несут
+// req_id: они принадлежат ходу сессии, а не одному chat.send.
+func (c *client) sendControlEvent(ce *adapter.ControlEvent, sid string) {
+	switch ce.Kind {
+	case msgApprovalRequest:
+		c.sendJSON(approvalRequestMsg{
+			Type:        msgApprovalRequest,
+			SessionID:   sid,
+			PromptID:    ce.PromptID,
+			Generation:  ce.Generation,
+			Command:     ce.Command,
+			Description: ce.Description,
+			Choices:     ce.Choices,
+		})
+	case msgClarifyRequest:
+		c.sendJSON(clarifyRequestMsg{
+			Type:        msgClarifyRequest,
+			SessionID:   sid,
+			PromptID:    ce.PromptID,
+			Generation:  ce.Generation,
+			Question:    ce.Question,
+			Choices:     ce.Choices,
+			MultiSelect: ce.MultiSelect,
+		})
+	case msgApprovalSettled, msgClarifySettled:
+		c.sendJSON(controlSettledMsg{
+			Type:       ce.Kind,
+			SessionID:  sid,
+			PromptID:   ce.PromptID,
+			Generation: ce.Generation,
+		})
+	}
+	// Неизвестные Kind игнорируются: протокол заморожен.
 }
 
 // handleSessionsList answers sessions.list from the agent's session view.
