@@ -263,14 +263,30 @@ func HostForQR(addr string) string { return qrHost(addr) }
 
 // --- QR ---------------------------------------------------------------------
 
+// qrContent — контент QR-кода сопряжения (Hearth v1, этап 6): внешний
+// https-адрес туннеля и путь PWA; код сопряжения — только во фрагменте,
+// на сервер не отправляется и в серверные логи не попадает.
+func qrContent(tunnelURL, code string) string {
+	return strings.TrimRight(tunnelURL, "/") + "/app#code=" + code
+}
+
 func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
 	code := r.URL.Query().Get("code")
 	held, _, ok := s.activeCode()
 	if !ok || code == "" || code != held {
-		http.Error(w, "нет активного кода парования", http.StatusBadRequest)
+		http.Error(w, "нет активного кода сопряжения", http.StatusBadRequest)
 		return
 	}
-	content := "hearth://" + qrHost(s.cfg.ListenAddr) + "#" + code
+	// Hearth v1, этап 6: QR строится из внешнего https-адреса туннеля,
+	// а не из 127.0.0.1. Пока туннель не готов — QR не показывается.
+	tunnelURL := s.currentTunnelStatus().URL
+	if tunnelURL == "" {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "туннель не готов — QR появится после запуска туннеля",
+		})
+		return
+	}
+	content := qrContent(tunnelURL, code)
 	png, err := qrcode.Encode(content, qrcode.Medium, 256)
 	if err != nil {
 		s.logf("qr encode: %v", err)
