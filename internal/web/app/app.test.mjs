@@ -322,3 +322,89 @@ test('initialView: содержит agentId (нужен для resync после
   const v = initialView();
   assert.equal(v.agentId, null);
 });
+// --- v1 этап 5 «Подтверждения и остановка»: карточки контроля и ack'и ------
+
+test('initialView: содержит controls (пустой массив)', () => {
+  assert.deepEqual(initialView().controls, []);
+});
+
+test('редьюсер: approval.request добавляет карточку подтверждения', () => {
+  const v = applyServerMessage(initialView(), {
+    type: 'approval.request', session_id: 's-1', prompt_id: 'p-1',
+    execution_generation: 3, command: 'rm file.txt', description: 'удалить файл',
+    choices: ['once', 'deny'],
+  });
+  assert.equal(v.controls.length, 1);
+  assert.deepEqual(v.controls[0], {
+    kind: 'approval', session_id: 's-1', prompt_id: 'p-1', generation: 3,
+    command: 'rm file.txt', description: 'удалить файл', choices: ['once', 'deny'],
+  });
+});
+
+test('редьюсер: clarify.request добавляет карточку вопроса', () => {
+  const v = applyServerMessage(initialView(), {
+    type: 'clarify.request', session_id: 's-1', prompt_id: 'c-1',
+    execution_generation: 5, question: 'Какой вариант?', choices: ['A', 'B'],
+    multi_select: true,
+  });
+  assert.equal(v.controls.length, 1);
+  assert.equal(v.controls[0].kind, 'clarify');
+  assert.equal(v.controls[0].question, 'Какой вариант?');
+  assert.equal(v.controls[0].multi_select, true);
+});
+
+test('редьюсер: approval.settled убирает свою карточку, чужие остаются', () => {
+  let v = applyServerMessage(initialView(), { type: 'approval.request', session_id: 's-1', prompt_id: 'p-1', execution_generation: 1, command: 'ls', description: '', choices: ['once'] });
+  v = applyServerMessage(v, { type: 'approval.request', session_id: 's-1', prompt_id: 'p-2', execution_generation: 1, command: 'pwd', description: '', choices: ['once'] });
+  v = applyServerMessage(v, { type: 'approval.settled', session_id: 's-1', prompt_id: 'p-1', execution_generation: 1 });
+  assert.equal(v.controls.length, 1);
+  assert.equal(v.controls[0].prompt_id, 'p-2');
+});
+
+test('редьюсер: clarify.settled убирает карточку вопроса', () => {
+  let v = applyServerMessage(initialView(), { type: 'clarify.request', session_id: 's-1', prompt_id: 'c-1', execution_generation: 2, question: '?', choices: [], multi_select: false });
+  v = applyServerMessage(v, { type: 'clarify.settled', session_id: 's-1', prompt_id: 'c-1', execution_generation: 2 });
+  assert.deepEqual(v.controls, []);
+});
+
+test('редьюсер: task.err записывает ошибку остановки', () => {
+  const v = applyServerMessage(initialView(), { type: 'task.err', req_id: 't1', error: 'агент недоступен' });
+  const last = v.messages[v.messages.length - 1];
+  assert.equal(last.role, 'error');
+  assert.ok(last.text.includes('агент недоступен'));
+});
+
+test('редьюсер: prompt.err записывает ошибку ответа', () => {
+  const v = applyServerMessage(initialView(), { type: 'prompt.err', req_id: 't2', error: 'промпт истёк' });
+  const last = v.messages[v.messages.length - 1];
+  assert.equal(last.role, 'error');
+  assert.ok(last.text.includes('промпт истёк'));
+});
+
+test('редьюсер: task.ok и prompt.ok не меняют представление', () => {
+  const v0 = initialView();
+  assert.equal(applyServerMessage(v0, { type: 'task.ok', req_id: 't3', session_id: 's-1' }), v0);
+  assert.equal(applyServerMessage(v0, { type: 'prompt.ok', req_id: 't4', session_id: 's-1', prompt_id: 'p-1' }), v0);
+});
+
+test('редьюсер: history.messages сбрасывает карточки контроля', () => {
+  let v = applyServerMessage(initialView(), { type: 'approval.request', session_id: 's-1', prompt_id: 'p-1', execution_generation: 1, command: 'ls', description: '', choices: ['once'] });
+  v = applyServerMessage(v, { type: 'history.messages', req_id: 'r', session_id: 's-1', messages: [] });
+  assert.deepEqual(v.controls, []);
+});
+
+test('редьюсер: chat.done убирает карточки этой сессии, чужие остаются', () => {
+  let v = beginChat(initialView(), 'c1', 'работай');
+  v = applyServerMessage(v, { type: 'approval.request', session_id: 's-1', prompt_id: 'p-1', execution_generation: 1, command: 'ls', description: '', choices: ['once'] });
+  v = applyServerMessage(v, { type: 'approval.request', session_id: 's-2', prompt_id: 'p-2', execution_generation: 1, command: 'pwd', description: '', choices: ['once'] });
+  v = applyServerMessage(v, { type: 'chat.done', req_id: 'c1', session_id: 's-1' });
+  assert.equal(v.controls.length, 1);
+  assert.equal(v.controls[0].prompt_id, 'p-2');
+});
+
+test('редьюсер: chat.err очищает карточки контроля', () => {
+  let v = beginChat(initialView(), 'c1', 'работай');
+  v = applyServerMessage(v, { type: 'approval.request', session_id: 's-1', prompt_id: 'p-1', execution_generation: 1, command: 'ls', description: '', choices: ['once'] });
+  v = applyServerMessage(v, { type: 'chat.err', req_id: 'c1', error: 'взрыв' });
+  assert.deepEqual(v.controls, []);
+});

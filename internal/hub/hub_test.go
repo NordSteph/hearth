@@ -921,3 +921,49 @@ func TestChatSend_AgentCreatesSession(t *testing.T) {
 		t.Fatalf("continuation session id = %v, want %v", sid2, sid)
 	}
 }
+
+// repeatCreatorAgent всегда возвращает один и тот же идентификатор сессии —
+// имитация гейтвея, вернувшего уже известную сессию (title-as-identity
+// resolve, повтор после потерянного ответа).
+type repeatCreatorAgent struct{ *creatorAgent }
+
+func (a *repeatCreatorAgent) CreateSession(_ context.Context, _ string) (string, error) {
+	return "creator-sess-fixed", nil
+}
+
+// TestChatSend_AgentReturnsExistingSessionTolerated: если агент вернул sid,
+// который стор уже знает, chat.send не имеет права падать в chat.err —
+// сессия уже зеркальнута, продолжение идёт по ней (иначе UNIQUE constraint
+// на sessions.id роняет каждый второй чат, как в приёмке probe5 тест B).
+func TestChatSend_AgentReturnsExistingSessionTolerated(t *testing.T) {
+	env := newTestEnv(t)
+	env.hub.cfg.Registry.Register(&repeatCreatorAgent{newCreatorAgent()})
+
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "k0", "agent": "creator", "text": "первое"})
+	sid, _ := runChat(t, c, "k0")
+
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "k1", "agent": "creator", "text": "второе"})
+	sid2, deltas := runChat(t, c, "k1")
+	if sid2 != sid {
+		t.Fatalf("second chat sid = %v, want %v", sid2, sid)
+	}
+	if got := strings.Join(deltas, ""); got != "stream-echo: второе" {
+		t.Fatalf("deltas = %q", got)
+	}
+
+	sessions, err := env.store.ListSessions("creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 {
+		t.Fatalf("store sessions = %v, want exactly one mirror", sessions)
+	}
+}

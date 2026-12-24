@@ -56,10 +56,12 @@
         <button id="btn-new-chat" class="secondary">Новый чат</button>
       </div>
       <div id="messages" aria-live="polite"></div>
+      <div id="controls" hidden></div>
       <form id="chat-form">
         <input id="chat-input" type="text" autocomplete="off"
                placeholder="сообщение…" required>
         <button type="submit">Отправить</button>
+        <button id="btn-stop" type="button" class="secondary danger" hidden>Остановить</button>
       </form>
       <p id="chat-err" class="err" hidden></p>
     </section>
