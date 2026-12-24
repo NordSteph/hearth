@@ -177,19 +177,23 @@ func (a *Adapter) listScope(ctx context.Context, extra map[string]any) ([]listRo
 	return out.Sessions, nil
 }
 
-// CreateSession implements adapter.SessionCreator: session.create with an
-// optional title; a rejected title is retried without one.
-func (a *Adapter) CreateSession(ctx context.Context, title string) (string, error) {
-	params := map[string]any{}
-	if title != "" {
-		params["title"] = title
+// CreateSession implements adapter.SessionCreator. Title deliberately NOT
+// sent: the gateway resolves titled creates by title (title-as-identity,
+// resolve_titled_session) and would merge distinct chats sharing an opening
+// into one session — that merge is what broke probe5 acceptance test B
+// (second chat got the first chat's sid, the store mirror hit the sessions.id
+// primary key). hearth keeps its own titles in the store. A fresh request_id
+// per create guarantees a unique session; a retry reuses it, and the gateway
+// resumes the frozen request for an exact retry (idempotent create).
+func (a *Adapter) CreateSession(ctx context.Context, _ string) (string, error) {
+	requestID, err := newRequestID()
+	if err != nil {
+		return "", fmt.Errorf("hermesgw: create session: %w", err)
 	}
+	params := map[string]any{"request_id": requestID}
 	res, err := a.client.Call(ctx, "session.create", params)
 	if err != nil {
-		var rpcErr *RPCError
-		if title != "" && asRPCError(err, &rpcErr) {
-			res, err = a.client.Call(ctx, "session.create", map[string]any{})
-		}
+		res, err = a.client.Call(ctx, "session.create", params)
 		if err != nil {
 			return "", fmt.Errorf("hermesgw: create session: %w", err)
 		}
@@ -515,10 +519,14 @@ func epochToTime(f float64) time.Time {
 	return time.Unix(sec, nsec)
 }
 
-func newSubmissionID() (string, error) {
+func newSubmissionID() (string, error) { return randHexID("submission id") }
+
+func newRequestID() (string, error) { return randHexID("request id") }
+
+func randHexID(what string) (string, error) {
 	buf := make([]byte, 16)
 	if _, err := rand.Read(buf); err != nil {
-		return "", fmt.Errorf("hermesgw: submission id: %w", err)
+		return "", fmt.Errorf("hermesgw: %s: %w", what, err)
 	}
 	return hex.EncodeToString(buf), nil
 }

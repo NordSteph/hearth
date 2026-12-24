@@ -420,9 +420,14 @@ func (c *client) handleChatSend(ctx context.Context, m envelope, dev pairing.Dev
 		sid = agentSid
 		// Mirror the agent-side session into the store: AddMessage below
 		// and the stream persistence both require the session to exist.
-		if err := c.hub.cfg.Store.CreateSession(sid, agent.ID(), dev.ID, titleOf(m.Text)); err != nil {
-			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: storeErrorText(err)})
-			return
+		// Tolerant mirror: if the agent handed back a session the store
+		// already knows (gateway-side resolve, retry after a lost reply),
+		// the mirror exists — continue on it instead of failing the chat.
+		if !c.sessionExists(agent.ID(), sid) {
+			if err := c.hub.cfg.Store.CreateSession(sid, agent.ID(), dev.ID, titleOf(m.Text)); err != nil {
+				c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: storeErrorText(err)})
+				return
+			}
 		}
 	} else if sid == "" {
 		// Store-local session id (mock/REST agents).

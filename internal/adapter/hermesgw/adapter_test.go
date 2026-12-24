@@ -241,29 +241,44 @@ func TestAdapterCreateSession(t *testing.T) {
 	if !ok {
 		t.Fatal("session.create not called")
 	}
-	if call.Params["title"] != "Привет" {
-		t.Errorf("title = %v", call.Params["title"])
+	// Гейтвей трактует title как identity (resolve_titled_session): с title
+	// два чата с одинаковым началом слились бы в одну сессию. Hearth шлёт
+	// создание без title; уникальность даёт request_id.
+	if _, has := call.Params["title"]; has {
+		t.Errorf("title must not be sent (title-as-identity merges chats): %v", call.Params["title"])
+	}
+	if rid, _ := call.Params["request_id"].(string); rid == "" {
+		t.Errorf("request_id must be sent: %v", call.Params)
 	}
 }
 
-func TestAdapterCreateSessionTitleRetry(t *testing.T) {
+func TestAdapterCreateSessionRetryIdempotent(t *testing.T) {
 	g := newGwServer()
+	var calls []map[string]any
 	g.responder("session.create", func(params map[string]any, ws *websocket.Conn) (any, error) {
-		if _, hasTitle := params["title"]; hasTitle {
-			return nil, &RPCError{Code: -32602, Message: "title rejected"}
+		calls = append(calls, params)
+		if len(calls) == 1 {
+			return nil, &RPCError{Code: -32603, Message: "transient"}
 		}
-		return map[string]any{"session_id": "local-noTitle"}, nil
+		return map[string]any{"session_id": "local-same"}, nil
 	})
 	a := newTestAdapter(t, g)
 	sid, err := a.CreateSession(context.Background(), "заголовок")
 	if err != nil {
-		t.Fatalf("retry after rejected title must succeed: %v", err)
+		t.Fatalf("retry must succeed: %v", err)
 	}
-	if sid != "local-noTitle" {
+	if sid != "local-same" {
 		t.Errorf("sid = %q", sid)
 	}
-	if n := g.rec.count("session.create"); n != 2 {
-		t.Errorf("session.create calls = %d, want 2", n)
+	if len(calls) != 2 {
+		t.Fatalf("session.create calls = %d, want 2", len(calls))
+	}
+	// Повтор идёт с тем же request_id: гейтвей подхватит замороженный
+	// запрос (идемпотентность), а не создаст вторую сессию.
+	rid0, _ := calls[0]["request_id"].(string)
+	rid1, _ := calls[1]["request_id"].(string)
+	if rid0 == "" || rid0 != rid1 {
+		t.Errorf("retry request_id = %q/%q, want same non-empty", rid0, rid1)
 	}
 }
 
