@@ -1,9 +1,12 @@
 package hub
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -776,5 +779,145 @@ func TestHistory_Unauthorized(t *testing.T) {
 	m = readMsg(t, c)
 	if m["type"] != "auth.err" {
 		t.Fatalf("want auth.err, got %v", m)
+	}
+}
+
+// --- Hearth v1, этап 3: агент, создающий сессии сам (путь SessionCreator) ---
+
+// creatorAgent имитирует hermesgw: сессии создаются на стороне агента
+// (агентские идентификаторы), транскрипт живёт у агента. Реализует
+// adapter.SessionCreator и adapter.HistoryAgent.
+type creatorAgent struct {
+	mu         sync.Mutex
+	nextID     int
+	transcript map[string][]adapter.Message
+}
+
+func newCreatorAgent() *creatorAgent {
+	return &creatorAgent{transcript: make(map[string][]adapter.Message)}
+}
+
+func (a *creatorAgent) ID() string   { return "creator" }
+func (a *creatorAgent) Name() string { return "Creator Agent" }
+
+func (a *creatorAgent) Status(context.Context) (string, error) { return "online", nil }
+
+// Sessions отдаёт список сессий, созданных на стороне агента.
+func (a *creatorAgent) Sessions(_ context.Context) ([]adapter.SessionInfo, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]adapter.SessionInfo, 0, a.nextID)
+	for i := 1; i <= a.nextID; i++ {
+		out = append(out, adapter.SessionInfo{ID: fmt.Sprintf("creator-sess-%d", i), Title: "создана агентом"})
+	}
+	return out, nil
+}
+
+func (a *creatorAgent) CreateSession(_ context.Context, _ string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.nextID++
+	sid := fmt.Sprintf("creator-sess-%d", a.nextID)
+	a.transcript[sid] = []adapter.Message{}
+	return sid, nil
+}
+
+func (a *creatorAgent) Chat(_ context.Context, req adapter.ChatRequest) (adapter.Stream, error) {
+	now := time.Now()
+	a.mu.Lock()
+	a.transcript[req.SessionID] = append(a.transcript[req.SessionID],
+		adapter.Message{Role: "user", Text: req.Text, CreatedAt: now},
+		adapter.Message{Role: "assistant", Text: "agent-echo: " + req.Text, CreatedAt: now},
+	)
+	a.mu.Unlock()
+	return &onceStream{chunk: adapter.Chunk{Text: "stream-echo: " + req.Text, Done: true}}, nil
+}
+
+func (a *creatorAgent) History(_ context.Context, sessionID string, _ int) ([]adapter.Message, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	msgs := a.transcript[sessionID]
+	out := make([]adapter.Message, len(msgs))
+	copy(out, msgs)
+	return out, nil
+}
+
+// onceStream отдаёт один чанк, затем io.EOF.
+type onceStream struct {
+	chunk adapter.Chunk
+	sent  bool
+}
+
+func (s *onceStream) Recv() (adapter.Chunk, error) {
+	if s.sent {
+		return adapter.Chunk{}, io.EOF
+	}
+	s.sent = true
+	return s.chunk, nil
+}
+
+func (s *onceStream) Close() error { return nil }
+
+// TestChatSend_AgentCreatesSession проверяет путь SessionCreator: новая
+// сессия создаётся агентом, хаба до неё нет, но стор обязан получить
+// зеркало сессии, иначе AddMessage вернёт ErrNotFound и chat.send упадёт.
+func TestChatSend_AgentCreatesSession(t *testing.T) {
+	env := newTestEnv(t)
+	env.hub.cfg.Registry.Register(newCreatorAgent())
+
+	code, _, err := env.pair.NewCode(store.RoleOwner, "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := dial(t, env)
+	token, _, _ := pairDevice(t, c, code, "laptop")
+	authDevice(t, c, token)
+
+	// Новый чат: сессию создаёт агент.
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "k0", "agent": "creator", "text": "первое"})
+	sid, deltas := runChat(t, c, "k0")
+	if sid != "creator-sess-1" {
+		t.Fatalf("session id = %v, want creator-sess-1", sid)
+	}
+	if got := strings.Join(deltas, ""); got != "stream-echo: первое" {
+		t.Fatalf("deltas = %q", got)
+	}
+
+	// Сессия и сообщения должны быть в сторе.
+	sessions, err := env.store.ListSessions("creator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sessions) != 1 || sessions[0].ID != sid {
+		t.Fatalf("store sessions = %v, want [creator-sess-1]", sessions)
+	}
+	storeMsgs, err := env.store.ListMessages(sid, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(storeMsgs) != 2 || storeMsgs[0].Role != "user" || storeMsgs[1].Role != "assistant" {
+		t.Fatalf("store messages = %v", storeMsgs)
+	}
+
+	// history.messages с агентом → транскрипт агента, не стора.
+	sendMsg(t, c, map[string]any{"type": "history.messages", "req_id": "k1", "agent": "creator", "session_id": sid})
+	m := readMsg(t, c)
+	if m["type"] != "history.messages" {
+		t.Fatalf("want history.messages, got %v", m)
+	}
+	msgs, _ := m["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("agent transcript = %v", m["messages"])
+	}
+	m1, _ := msgs[1].(map[string]any)
+	if strField(t, m1, "text") != "agent-echo: первое" {
+		t.Fatalf("history.messages routed to store, not agent: %v", m["messages"])
+	}
+
+	// Продолжение той же сессии.
+	sendMsg(t, c, map[string]any{"type": "chat.send", "req_id": "k2", "agent": "creator", "session_id": sid, "text": "второе"})
+	sid2, _ := runChat(t, c, "k2")
+	if sid2 != sid {
+		t.Fatalf("continuation session id = %v, want %v", sid2, sid)
 	}
 }

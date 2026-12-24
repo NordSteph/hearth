@@ -210,3 +210,42 @@ func TestSaveLoad_AdaptersStructuredRoundTrip(t *testing.T) {
 		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", cfg2.Agents, cfg.Agents)
 	}
 }
+
+// Hearth v1, этап 3 (задача 3.3): attach_command — путь к CLI Hermes для
+// gateway attach (адаптер hermesgw). Живая приёмка 3.5 вскрыла: поле есть
+// в AdapterEntry и пишется MarshalJSON, но отсутствовало в allow-листе
+// parseAdapterEntry — Load отвергал валидный конфиг, а round-trip Save/Load
+// терял поле.
+
+func TestLoad_AdaptersAttachCommand(t *testing.T) {
+	writeConfigFile(t, `{"adapters": [{"type": "hermes", "attach_command": "E:/tools/hermes.exe"}]}`)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Agents[0].AttachCommand != "E:/tools/hermes.exe" {
+		t.Fatalf("attach_command not parsed: %+v", cfg.Agents[0])
+	}
+}
+
+func TestSaveLoad_AdaptersAttachCommandRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	overrideDataDir(t, dir)
+	cfg, err := Load() // defaults
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	cfg.Agents = []AdapterEntry{
+		{Type: "hermes", Name: "Hermes", AttachCommand: "E:/tools/hermes.exe"},
+	}
+	if err := cfg.Save(); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	cfg2, err := Load()
+	if err != nil {
+		t.Fatalf("Load after Save: %v", err)
+	}
+	if cfg2.Agents[0].AttachCommand != "E:/tools/hermes.exe" {
+		t.Fatalf("attach_command lost on round trip: %+v", cfg2.Agents[0])
+	}
+}

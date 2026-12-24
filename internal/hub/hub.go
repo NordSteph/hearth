@@ -390,6 +390,11 @@ func (c *client) handleAgentsList(ctx context.Context, m envelope) {
 // carry the store session id, which is what ListMessages queries. When the
 // client sends a session_id, it is passed to the agent and mirrored into
 // the store if unknown, so continuations persist.
+//
+// Hearth v1, этап 3: for agents that implement adapter.SessionCreator
+// (like hermesgw), a new session is created on the agent side and its
+// agent-issued id becomes the session id; the session is mirrored into the
+// store so persistence (AddMessage and the stream) keeps working.
 func (c *client) handleChatSend(ctx context.Context, m envelope, dev pairing.Device) {
 	agent, err := c.hub.cfg.Registry.Get(m.Agent)
 	if err != nil {
@@ -398,7 +403,23 @@ func (c *client) handleChatSend(ctx context.Context, m envelope, dev pairing.Dev
 	}
 	sid := m.SessionID
 	agentSid := m.SessionID
-	if sid == "" {
+	if creator, ok := agent.(adapter.SessionCreator); ok && sid == "" {
+		// Agent-side session creation (hermesgw: session.create RPC).
+		var err error
+		agentSid, err = creator.CreateSession(ctx, titleOf(m.Text))
+		if err != nil {
+			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: err.Error()})
+			return
+		}
+		sid = agentSid
+		// Mirror the agent-side session into the store: AddMessage below
+		// and the stream persistence both require the session to exist.
+		if err := c.hub.cfg.Store.CreateSession(sid, agent.ID(), dev.ID, titleOf(m.Text)); err != nil {
+			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: storeErrorText(err)})
+			return
+		}
+	} else if sid == "" {
+		// Store-local session id (mock/REST agents).
 		sid, err = newSessionID()
 		if err != nil {
 			c.sendJSON(chatErrMsg{Type: msgChatErr, ReqID: m.ReqID, Error: err.Error()})
@@ -638,11 +659,38 @@ func (c *client) handleHistorySessions(ctx context.Context, m envelope) {
 	c.sendJSON(out)
 }
 
-// handleHistoryMessages answers history.messages with the store transcript.
-// limit <= 0 means all messages; limit > 0 the most recent ones, oldest
-// first. Unknown session -> empty list. Store failure -> history.err.
+// handleHistoryMessages answers history.messages. If the agent implements
+// adapter.HistoryAgent (like hermesgw), the agent's transcript is used;
+// otherwise the store transcript is returned. limit <= 0 means all messages;
+// limit > 0 the most recent ones, oldest first. Unknown session/agent -> empty
+// list. Store/agent failure -> history.err.
 func (c *client) handleHistoryMessages(ctx context.Context, m envelope) {
-	msgs, err := c.hub.cfg.Store.ListMessages(m.SessionID, m.Limit)
+	var msgs []adapter.Message
+	var err error
+	useStore := true
+	if m.Agent != "" {
+		if agent, lookupErr := c.hub.cfg.Registry.Get(m.Agent); lookupErr == nil {
+			if histAgent, ok := agent.(adapter.HistoryAgent); ok {
+				msgs, err = histAgent.History(ctx, m.SessionID, m.Limit)
+				useStore = false
+			}
+		}
+	}
+	if useStore {
+		storeMsgs, storeErr := c.hub.cfg.Store.ListMessages(m.SessionID, m.Limit)
+		if storeErr != nil {
+			c.sendJSON(historyErrMsg{Type: msgHistoryErr, ReqID: m.ReqID, Error: storeErr.Error()})
+			return
+		}
+		msgs = make([]adapter.Message, 0, len(storeMsgs))
+		for _, msg := range storeMsgs {
+			msgs = append(msgs, adapter.Message{
+				Role:      msg.Role,
+				Text:      msg.Text,
+				CreatedAt: msg.CreatedAt,
+			})
+		}
+	}
 	if err != nil {
 		c.sendJSON(historyErrMsg{Type: msgHistoryErr, ReqID: m.ReqID, Error: err.Error()})
 		return

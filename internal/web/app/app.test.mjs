@@ -221,12 +221,12 @@ test('редьюсер: chat.err записывает ошибку и очища
   assert.equal(v.stream, null);
 });
 
-test('редьюсер: history.messages разворачивается хронологически', () => {
+test('редьюсер: history.messages отображается хронологически (старые сверху)', () => {
   const v = applyServerMessage(initialView(), {
     type: 'history.messages', req_id: 'r2', session_id: 's-1',
     messages: [
-      { role: 'assistant', text: 'второе', created_at: '2026-12-22T10:00:02Z' },
       { role: 'user', text: 'первое', created_at: '2026-12-22T10:00:01Z' },
+      { role: 'assistant', text: 'второе', created_at: '2026-12-22T10:00:02Z' },
     ],
   });
   assert.equal(v.messages.length, 2);

@@ -2,7 +2,9 @@
 
 package e2e
 
-// T6 «E2E: два агента на фейковых серверах» (план фазы 2 «Adapters»).
+// T6 «E2E: два агента на фейковых серверах» (план фазы 2 «Adapters»,
+// переработано под Hearth v1 этап 3: Hermes-агент теперь говорит по
+// gateway WS JSON-RPC, а не по REST+SSE).
 //
 // Сценарий (бриф task-6-brief.md): discovery находит оба фейковых сервиса,
 // Registry отдаёт адаптеры, Status/Chat/Sessions работают у обоих; после
@@ -20,7 +22,6 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -33,14 +34,12 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/NordSteph/hearth/internal/adapter"
-	"github.com/NordSteph/hearth/internal/adapter/hermes"
+	"github.com/NordSteph/hearth/internal/adapter/hermesgw"
 	"github.com/NordSteph/hearth/internal/adapter/openclaw"
 	"github.com/NordSteph/hearth/internal/discovery"
 )
 
 const (
-	e2eHermesKeyEnv = "HEARTH_E2E_HERMES_API_KEY"
-	e2eHermesKey    = "e2e-fake-hermes-key"    // фейковый ключ, не секрет
 	e2eGatewayToken = "e2e-fake-gateway-token" // фейковый токен gateway, не секрет
 	e2eGatewayNonce = "e2e-nonce-0123456789abcdef"
 	e2eGatewayTS    = int64(1765756800000) // фиксированный ts, детерминизм
@@ -69,27 +68,139 @@ func (s *e2eFakeServer) shutdown() {
 	})
 }
 
-// e2eSSE форматирует одно SSE-событие (тот же формат, что в hermes-тестах).
-func e2eSSE(event, data string) string {
-	return "event: " + event + "\ndata: " + data + "\n\n"
-}
-
 // e2eWSURL конвертирует http(s)-URL в ws(s)-URL.
 func e2eWSURL(httpURL string) string {
 	return "ws" + strings.TrimPrefix(httpURL, "http")
 }
 
-// --- Фейковый Hermes Agent: /health, /api/sessions, /api/sessions/{id}/chat/stream ---
+// --- Фейковый Hermes gateway: /health + WS /api/ws (JSON-RPC) ---
 
-// newFakeHermesServer поднимает фейковый Hermes на loopback:
-//   - GET /health => 200 (для Status и discovery-пробы);
-//   - GET /api/sessions?limit=100&offset=0 => один сессией;
-//   - POST /api/sessions/{id}/chat/stream => SSE: delta "H", delta "i",
-//     run.completed (ключи не проверяются строго — «любой Bearer»).
-func newFakeHermesServer(t *testing.T) *e2eFakeServer {
+// e2eFakeAttacher — Attacher-заглушка: отдаёт координаты фейкового
+// gateway (URL и фейковый тикет). Настоящий CLI-аттачер не запускается.
+type e2eFakeAttacher struct {
+	url string
+}
+
+func (a *e2eFakeAttacher) Attach(context.Context) (*hermesgw.AttachInfo, error) {
+	return &hermesgw.AttachInfo{
+		URL:      a.url,
+		Ticket:   "e2e-fake-ticket",
+		Protocol: "hermes-gateway-v1",
+	}, nil
+}
+
+// newFakeHermesGateway поднимает фейковый Hermes gateway на loopback:
+//   - GET /health => 200 (discovery-проба);
+//   - WS /api/ws => JSON-RPC: ping => {pong}; session.list => одна
+//     сессия; session.resume => snapshot; prompt.submit => receipt
+//     {admission_id, status:"queued"} и события delta "H", delta "i",
+//     message.complete {outcome:"completed"}.
+//
+// Wire-форматы совпадают с internal/adapter/hermesgw (см. adapter_test.go).
+func newFakeHermesGateway(t *testing.T) *e2eFakeServer {
 	t.Helper()
-	mux := http.NewServeMux()
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
 
+	var mu sync.Mutex
+	var conns []*websocket.Conn
+
+	wsHandler := func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		mu.Lock()
+		conns = append(conns, conn)
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			for i, c := range conns {
+				if c == conn {
+					conns = append(conns[:i], conns[i+1:]...)
+					break
+				}
+			}
+			mu.Unlock()
+			conn.Close()
+		}()
+		conn.SetReadLimit(64 << 10)
+
+		for {
+			var frame struct {
+				ID     int             `json:"id"`
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			if err := conn.ReadJSON(&frame); err != nil {
+				return // соединение закрыто (адаптер/сервер останавливаются)
+			}
+			switch frame.Method {
+			case "ping":
+				_ = conn.WriteJSON(map[string]any{
+					"jsonrpc": "2.0", "id": frame.ID,
+					"result": map[string]any{"pong": true},
+				})
+			case "session.list":
+				_ = conn.WriteJSON(map[string]any{
+					"jsonrpc": "2.0", "id": frame.ID,
+					"result": map[string]any{
+						"sessions": []any{map[string]any{
+							"session_id": "sess-e2e-1", "id": "sess-e2e-1",
+							"title": "E2E-сессия", "started_at": float64(e2eGatewayTS) / 1000,
+						}},
+						"scope": "live",
+					},
+				})
+			case "session.resume":
+				_ = conn.WriteJSON(map[string]any{
+					"jsonrpc": "2.0", "id": frame.ID,
+					"result": map[string]any{"session_id": "sess-e2e-1", "messages": []any{}},
+				})
+			case "prompt.submit":
+				var p struct {
+					SessionID string `json:"session_id"`
+					Text      string
+				}
+				_ = json.Unmarshal(frame.Params, &p)
+				if p.Text == "" {
+					t.Error("gateway: prompt.submit с пустым text")
+				}
+				if err := conn.WriteJSON(map[string]any{
+					"jsonrpc": "2.0", "id": frame.ID,
+					"result": map[string]any{"admission_id": "adm-e2e-1", "status": "queued"},
+				}); err != nil {
+					return
+				}
+				events := []map[string]any{
+					{
+						"type": "message.delta", "session_id": p.SessionID, "admission_id": "adm-e2e-1",
+						"payload": map[string]any{"text": "H"},
+					},
+					{
+						"type": "message.delta", "session_id": p.SessionID, "admission_id": "adm-e2e-1",
+						"payload": map[string]any{"text": "i"},
+					},
+					{
+						"type": "message.complete", "session_id": p.SessionID, "admission_id": "adm-e2e-1",
+						"payload": map[string]any{"outcome": "completed", "status": "complete"},
+					},
+				}
+				for _, ev := range events {
+					if err := conn.WriteJSON(map[string]any{
+						"jsonrpc": "2.0", "method": "event", "params": ev,
+					}); err != nil {
+						return
+					}
+				}
+			default:
+				_ = conn.WriteJSON(map[string]any{
+					"jsonrpc": "2.0", "id": frame.ID, "result": map[string]any{},
+				})
+			}
+		}
+	}
+
+	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			t.Errorf("health: method = %s, want GET", r.Method)
@@ -98,58 +209,18 @@ func newFakeHermesServer(t *testing.T) *e2eFakeServer {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
-
-	mux.HandleFunc("/api/sessions", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			t.Errorf("sessions: method = %s, want GET", r.Method)
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
-		if got := r.URL.Query().Get("limit"); got != "100" {
-			t.Errorf("sessions: limit query = %q, want 100", got)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"sessions":[{"id":"sess-e2e-1","title":"E2E-сессия","updated_at":"2026-12-15T10:00:00Z"}]}`))
-	})
-
-	mux.HandleFunc("/api/sessions/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/chat/stream") {
-			http.NotFound(w, r)
-			return
-		}
-		var body struct {
-			Input string `json:"input"`
-		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.Input == "" {
-			t.Error("chat/stream: пустой input в теле запроса")
-		}
-		if auth := r.Header.Get("Authorization"); !strings.HasPrefix(auth, "Bearer ") {
-			t.Errorf("chat/stream: Authorization = %q, want префикс Bearer", auth)
-		}
-		flusher, ok := w.(http.Flusher)
-		if !ok {
-			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.WriteHeader(http.StatusOK)
-		flusher.Flush()
-		events := []string{
-			e2eSSE("assistant.delta", `{"text":"H"}`),
-			e2eSSE("assistant.delta", `{"text":"i"}`),
-			e2eSSE("run.completed", `{"status":"completed"}`),
-		}
-		for _, ev := range events {
-			if _, err := fmt.Fprint(w, ev); err != nil {
-				return // клиент отключился
-			}
-			flusher.Flush()
-		}
-	})
+	mux.HandleFunc("/api/ws", wsHandler)
 
 	srv := &e2eFakeServer{Server: httptest.NewServer(mux)}
+	srv.closeConns = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			// Жёсткое закрытие без close-фрейма: как обрыв процесса настоящего
+			// сервиса; graceful Close() gorilla ждала бы ответа пира.
+			_ = c.UnderlyingConn().Close()
+		}
+	}
 	t.Cleanup(srv.shutdown)
 	return srv
 }
@@ -386,7 +457,7 @@ func e2eCollectStream(t *testing.T, s adapter.Stream) string {
 
 // TestE2E_TwoAgentsOnFakeServers — сквозной сценарий T6.
 func TestE2E_TwoAgentsOnFakeServers(t *testing.T) {
-	hermesSrv := newFakeHermesServer(t)
+	hermesSrv := newFakeHermesGateway(t)
 	gwSrv := newFakeOpenClawGateway(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -413,14 +484,16 @@ func TestE2E_TwoAgentsOnFakeServers(t *testing.T) {
 	}
 
 	// 2. Адаптеры и Registry — та же сборка, что в cmd/hearthd.
-	t.Setenv(e2eHermesKeyEnv, e2eHermesKey)
-	hAdapter, err := hermes.New(hermes.Config{
-		BaseURL:   hermesSrv.URL,
-		APIKeyEnv: e2eHermesKeyEnv,
+	hAdapter, err := hermesgw.New(hermesgw.Config{
+		Attacher:      &e2eFakeAttacher{url: e2eWSURL(hermesSrv.URL) + "/api/ws"},
+		AgentID:       "hermes",
+		RPCTimeout:    5 * time.Second,
+		StreamTimeout: 5 * time.Second,
 	})
 	if err != nil {
-		t.Fatalf("hermes.New: %v", err)
+		t.Fatalf("hermesgw.New: %v", err)
 	}
+	defer hAdapter.Close()
 	ocAdapter, err := openclaw.New(openclaw.AdapterConfig{
 		WSURL:        e2eWSURL(gwSrv.URL),
 		GatewayToken: e2eGatewayToken,
