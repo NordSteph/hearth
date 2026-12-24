@@ -60,8 +60,8 @@ type AdapterEntry struct {
 	Type          string `json:"type"`
 	Name          string `json:"name,omitempty"`
 	BaseURL       string `json:"base_url,omitempty"`
-	APIKeyEnv     string `json:"api_key_env,omitempty"`  // hermes: ENV name with Bearer token
-	TokenEnv      string `json:"token_env,omitempty"`    // openclaw: ENV name with gateway token
+	APIKeyEnv     string `json:"api_key_env,omitempty"`    // hermes: ENV name with Bearer token
+	TokenEnv      string `json:"token_env,omitempty"`      // openclaw: ENV name with gateway token
 	AttachCommand string `json:"attach_command,omitempty"` // hermesgw: path to hermes CLI for gateway attach
 }
 
@@ -202,11 +202,12 @@ func parseAdapters(raw json.RawMessage) ([]AdapterEntry, error) {
 
 // adapterEntryFields are the only keys allowed inside an adapter object.
 var adapterEntryFields = map[string]bool{
-	"type":        true,
-	"name":        true,
-	"base_url":    true,
-	"api_key_env": true,
-	"token_env":   true,
+	"type":           true,
+	"name":           true,
+	"base_url":       true,
+	"api_key_env":    true,
+	"token_env":      true,
+	"attach_command": true, // hermesgw: путь к CLI Hermes (этап 3, задача 3.3)
 }
 
 // tunnelFields are the only keys allowed inside the "tunnel" object.
@@ -248,7 +249,7 @@ func parseAdapterEntry(idx int, raw json.RawMessage) (AdapterEntry, error) {
 	}
 	for k := range fields {
 		if !adapterEntryFields[k] {
-			return AdapterEntry{}, fmt.Errorf("adapters[%d]: unknown field %q (allowed: type, name, base_url, api_key_env, token_env)", idx, k)
+			return AdapterEntry{}, fmt.Errorf("adapters[%d]: unknown field %q (allowed: type, name, base_url, api_key_env, token_env, attach_command)", idx, k)
 		}
 	}
 	var e AdapterEntry
