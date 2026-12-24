@@ -13,6 +13,8 @@ import {
   initialView,
   beginChat,
   applyServerMessage,
+  resolveTunnelURL,
+  needsHistoryResync,
 } from './app.js';
 
 // --- разбор hearth://host#code ----------------------------------------------
@@ -261,4 +263,62 @@ test('редьюсер: неизвестный тип сообщения — п�
   const v0 = initialView();
   const v = applyServerMessage(v0, { type: 'device.revoke.ok', req_id: 'x' });
   assert.equal(v, v0);
+});
+
+// --- v1 этап 4 «Устойчивость»: tunnel.url и resync после переподключения ----
+
+test('resolveTunnelURL: адрес не изменился — переподключение не нужно', () => {
+  const r = resolveTunnelURL('https://abc.trycloudflare.com', 'https://abc.trycloudflare.com');
+  assert.equal(r.reconnect, false);
+  assert.equal(r.server, 'https://abc.trycloudflare.com');
+});
+
+test('resolveTunnelURL: сервер шлёт tunnel.url при каждом подключении — луп разорван', () => {
+  // Клиент подключён к локхоосту, сервер при подключении присылает
+  // tunnel.url с тем же адресом. Без условия connect() вызывался бы
+  // снова, сервер присылал бы то же сообщение — бесконечный луп.
+  const cur = 'http://127.0.0.1:19223';
+  const r = resolveTunnelURL(cur, cur);
+  assert.equal(r.reconnect, false);
+  assert.equal(r.server, cur);
+});
+
+test('resolveTunnelURL: адрес изменился — переподключение', () => {
+  const r = resolveTunnelURL('http://127.0.0.1:19223', 'https://xyz.trycloudflare.com');
+  assert.equal(r.reconnect, true);
+  assert.equal(r.server, 'https://xyz.trycloudflare.com');
+});
+
+test('resolveTunnelURL: нормализация — хвостовые слеши и schemes', () => {
+  const r = resolveTunnelURL('https://abc.trycloudflare.com', 'https://abc.trycloudflare.com/');
+  assert.equal(r.reconnect, false);
+  const r2 = resolveTunnelURL('http://abc.trycloudflare.com', 'https://abc.trycloudflare.com');
+  assert.equal(r2.reconnect, true); // другой scheme — другой адрес
+});
+
+test('resolveTunnelURL: мусор — без переподключения, старый адрес сохраняется', () => {
+  const r = resolveTunnelURL('http://127.0.0.1:19223', '   ');
+  assert.equal(r.reconnect, false);
+  assert.equal(r.server, 'http://127.0.0.1:19223');
+  // Пустая строка и не-URL — тоже null из normalizeServerInput.
+  const r2 = resolveTunnelURL('http://h.example', '');
+  assert.equal(r2.reconnect, false);
+  assert.equal(r2.server, 'http://h.example');
+  const r3 = resolveTunnelURL('http://h.example', 'совсем не адрес');
+  assert.equal(r3.reconnect, false);
+  assert.equal(r3.server, 'http://h.example');
+});
+
+test('needsHistoryResync: открыта сессия — нужен resync пропущенного', () => {
+  assert.equal(needsHistoryResync({ sessionId: 's-1', agentId: 'a1' }), true);
+});
+
+test('needsHistoryResync: сессия не открыта — resync не нужен', () => {
+  assert.equal(needsHistoryResync({ sessionId: null }), false);
+  assert.equal(needsHistoryResync(initialView()), false);
+});
+
+test('initialView: содержит agentId (нужен для resync после переподключения)', () => {
+  const v = initialView();
+  assert.equal(v.agentId, null);
 });
