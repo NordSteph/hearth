@@ -612,6 +612,108 @@ func TestAdapterTaskControlRPCs(t *testing.T) {
 	}
 }
 
+// Три теста ниже описывают канонический паттерн остановки у гейтвея
+// (acp_adapter/gateway_server.py::_cancel_admission): session.interrupt
+// требует точного execution_generation (session_authority.py: несовпадение →
+// stale_generation), поэтому адаптер сначала отменяет собственную admission
+// через prompt.cancel (гейтвей внутри сам обрабатывает started→interrupt и
+// queued→cancel_queued), а при stale_generation падает на prompt.receipt.
+
+// TestAdapterInterruptTaskCancelsOwnAdmission: если admission известна,
+// остановка идёт через prompt.cancel, session.interrupt не вызывается.
+func TestAdapterInterruptTaskCancelsOwnAdmission(t *testing.T) {
+	g := newGwServer()
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-1", "status": "queued"}, nil
+	})
+	g.responder("prompt.cancel", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"status": "terminal"}, nil
+	})
+	a := newTestAdapter(t, g)
+
+	if _, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-adm-1", Text: "sleep 90"}); err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if err := a.InterruptTask(context.Background(), "local-adm-1"); err != nil {
+		t.Fatalf("InterruptTask: %v", err)
+	}
+	call, ok := g.rec.find("prompt.cancel")
+	if !ok {
+		t.Fatal("prompt.cancel не вызван: адаптер обязан отменять собственную admission")
+	}
+	if call.Params["session_id"] != "local-adm-1" || call.Params["admission_id"] != "adm-1" {
+		t.Errorf("prompt.cancel params = %v", call.Params)
+	}
+	if _, bad := g.rec.find("session.interrupt"); bad {
+		t.Error("session.interrupt не должен вызываться, когда prompt.cancel успех")
+	}
+}
+
+// TestAdapterInterruptTaskStaleCancelThenReceiptInterrupt: cancel отбивается
+// stale_generation, receipt показывает status=started — interrupt вызывается
+// с точным execution_generation из receipt (его требует гейтвей).
+func TestAdapterInterruptTaskStaleCancelThenReceiptInterrupt(t *testing.T) {
+	g := newGwServer()
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-2", "status": "queued"}, nil
+	})
+	g.responder("prompt.cancel", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return nil, &RPCError{Code: 4001, Message: "stale_generation"}
+	})
+	g.responder("prompt.receipt", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"status": "started", "execution_generation": 7}, nil
+	})
+	a := newTestAdapter(t, g)
+
+	if _, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-adm-2", Text: "sleep 90"}); err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if err := a.InterruptTask(context.Background(), "local-adm-2"); err != nil {
+		t.Fatalf("InterruptTask: %v", err)
+	}
+	rec, ok := g.rec.find("prompt.receipt")
+	if !ok {
+		t.Fatal("prompt.receipt не вызван после stale cancel")
+	}
+	if rec.Params["session_id"] != "local-adm-2" || rec.Params["admission_id"] != "adm-2" {
+		t.Errorf("prompt.receipt params = %v", rec.Params)
+	}
+	call, ok := g.rec.find("session.interrupt")
+	if !ok {
+		t.Fatal("session.interrupt не вызван после stale cancel и started receipt")
+	}
+	if call.Params["session_id"] != "local-adm-2" || call.Params["execution_generation"] != float64(7) {
+		t.Errorf("session.interrupt params = %v (гейтвей требует точный execution_generation)", call.Params)
+	}
+}
+
+// TestAdapterInterruptTaskSettledInBetween: cancel отбивается stale_generation,
+// но receipt показывает, что ход уже не исполняется — останавливать нечего,
+// InterruptTask завершается чисто, session.interrupt не вызывается.
+func TestAdapterInterruptTaskSettledInBetween(t *testing.T) {
+	g := newGwServer()
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-3", "status": "queued"}, nil
+	})
+	g.responder("prompt.cancel", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return nil, &RPCError{Code: 4001, Message: "stale_generation"}
+	})
+	g.responder("prompt.receipt", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"status": "terminal"}, nil
+	})
+	a := newTestAdapter(t, g)
+
+	if _, err := a.Chat(context.Background(), adapter.ChatRequest{SessionID: "local-adm-3", Text: "sleep 90"}); err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	if err := a.InterruptTask(context.Background(), "local-adm-3"); err != nil {
+		t.Fatalf("InterruptTask: %v", err)
+	}
+	if _, bad := g.rec.find("session.interrupt"); bad {
+		t.Error("session.interrupt не должен вызываться, когда ход уже завершился")
+	}
+}
+
 var _ adapter.Agent = (*Adapter)(nil)
 var _ adapter.SessionCreator = (*Adapter)(nil)
 var _ adapter.HistoryAgent = (*Adapter)(nil)

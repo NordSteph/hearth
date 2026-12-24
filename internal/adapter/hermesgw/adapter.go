@@ -47,6 +47,9 @@ type Adapter struct {
 	client        *Client
 	streamTimeout time.Duration
 	sessionsLimit int
+
+	mu         sync.Mutex
+	admissions map[string]string // session_id → последняя admission_id из prompt.submit
 }
 
 // New builds an adapter. No connection is made until the first call.
@@ -85,6 +88,7 @@ func New(cfg Config) (*Adapter, error) {
 		client:        client,
 		streamTimeout: streamTimeout,
 		sessionsLimit: sessionsLimit,
+		admissions:    map[string]string{},
 	}, nil
 }
 
@@ -264,6 +268,9 @@ func (a *Adapter) Chat(ctx context.Context, req adapter.ChatRequest) (adapter.St
 		cancel()
 		return nil, fmt.Errorf("hermesgw: submit: unexpected status %q", receipt.Status)
 	}
+	if receipt.AdmissionID != "" {
+		a.setAdmission(sid, receipt.AdmissionID)
+	}
 	return &chatStream{
 		sub:         sub,
 		admissionID: receipt.AdmissionID,
@@ -272,15 +279,102 @@ func (a *Adapter) Chat(ctx context.Context, req adapter.ChatRequest) (adapter.St
 	}, nil
 }
 
-// InterruptTask implements adapter.TaskControl: the gateway RPC
-// session.interrupt stops the running turn (Hearth v1, stage 5).
+// InterruptTask implements adapter.TaskControl (Hearth v1, stage 5).
+// Гейтвейский session.interrupt требует точного execution_generation
+// (session_authority.py::interrupt: несовпадение → stale_generation), поэтому
+// сначала отменяем собственную admission через prompt.cancel — гейтвей внутри
+// сам обрабатывает started→interrupt и queued→cancel_queued; при
+// stale_generation падаем на receipt (канонический паттерн:
+// acp_adapter/gateway_server.py::_cancel_admission).
 func (a *Adapter) InterruptTask(ctx context.Context, sessionID string) error {
-	if _, err := a.client.Call(ctx, "session.interrupt", map[string]any{
-		"session_id": sessionID,
-	}); err != nil {
+	admissionID, ok := a.admissionFor(sessionID)
+	if !ok {
+		// Admission не записана (чат создан до записи или чужой сессии):
+		// голый interrupt — гейтвей либо примет, либо честно откажет.
+		if _, err := a.client.Call(ctx, "session.interrupt", map[string]any{
+			"session_id": sessionID,
+		}); err != nil {
+			return fmt.Errorf("hermesgw: interrupt %s: %w", sessionID, err)
+		}
+		return nil
+	}
+	if _, err := a.client.Call(ctx, "prompt.cancel", map[string]any{
+		"session_id": sessionID, "admission_id": admissionID,
+	}); err == nil {
+		return nil
+	} else if !isStaleGeneration(err) {
+		return fmt.Errorf("hermesgw: cancel %s: %w", sessionID, err)
+	}
+	rec, err := a.receipt(ctx, sessionID, admissionID)
+	if err != nil {
+		return err
+	}
+	if rec.Status != "started" {
+		return nil // Ход завершился между cancel и receipt: останавливать нечего.
+	}
+	_, err = a.client.Call(ctx, "session.interrupt", map[string]any{
+		"session_id":           sessionID,
+		"execution_generation": rec.ExecutionGeneration,
+	})
+	if err == nil {
+		return nil
+	}
+	if !isStaleGeneration(err) {
+		return fmt.Errorf("hermesgw: interrupt %s: %w", sessionID, err)
+	}
+	// Interrupt конфликт с завершением: перечитываем receipt только этой
+	// admission, не подменяя текущей генерацией сессии (она может принадлежать
+	// уже следующему ходу).
+	rec, err = a.receipt(ctx, sessionID, admissionID)
+	if err != nil {
+		return err
+	}
+	if rec.Status != "terminal" {
 		return fmt.Errorf("hermesgw: interrupt %s: %w", sessionID, err)
 	}
 	return nil
+}
+
+type interruptReceipt struct {
+	Status              string `json:"status"`
+	ExecutionGeneration int    `json:"execution_generation"`
+}
+
+func (a *Adapter) receipt(ctx context.Context, sessionID, admissionID string) (interruptReceipt, error) {
+	res, err := a.client.Call(ctx, "prompt.receipt", map[string]any{
+		"session_id": sessionID, "admission_id": admissionID,
+	})
+	if err != nil {
+		return interruptReceipt{}, fmt.Errorf("hermesgw: receipt %s: %w", sessionID, err)
+	}
+	var rec interruptReceipt
+	if err := json.Unmarshal(res, &rec); err != nil {
+		return interruptReceipt{}, fmt.Errorf("hermesgw: receipt %s: parse: %w", sessionID, err)
+	}
+	return rec, nil
+}
+
+func (a *Adapter) setAdmission(sessionID, admissionID string) {
+	a.mu.Lock()
+	if a.admissions == nil {
+		a.admissions = map[string]string{}
+	}
+	a.admissions[sessionID] = admissionID
+	a.mu.Unlock()
+}
+
+func (a *Adapter) admissionFor(sessionID string) (string, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	id, ok := a.admissions[sessionID]
+	return id, ok
+}
+
+// isStaleGeneration — гоночный отказ гейтвея: указанное поколение/ход уже не
+// актуальны. Причина приходит в Message (RPCError.Message), код 4001.
+func isStaleGeneration(err error) bool {
+	var rpcErr *RPCError
+	return asRPCError(err, &rpcErr) && rpcErr.Message == "stale_generation"
 }
 
 // RespondApproval implements adapter.TaskControl: the gateway RPC
