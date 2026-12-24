@@ -122,11 +122,31 @@ export function normalizeServerInput(text) {
   }
 }
 
+// Решение о переподключении по сообщению tunnel.url/server.url (v1 этап 4
+// «Устойчивость»). Сервер присылает tunnel.url при каждом подключении,
+// поэтому безусловное переподключение даёт бесконечный луп: клиент
+// подключается, получает тот же адрес, подключается снова… Переподключаемся
+// только если адрес действительно изменился. При мусорном вводе сохраняем
+// старый адрес и не переподключаемся.
+export function resolveTunnelURL(currentServer, msgURL) {
+  const url = normalizeServerInput(msgURL);
+  const cur = normalizeServerInput(currentServer || '');
+  if (!url) return { server: cur || '', reconnect: false };
+  return { server: url, reconnect: cur !== url };
+}
+
 // --- модель представления и редьюсер (задача 4) ------------------------------
 
 // Представление клиента: агенты, сессии, стенограмма, активный поток чата.
 export function initialView() {
-  return { agents: [], sessions: [], messages: [], stream: null, sessionId: null };
+  return { agents: [], sessions: [], messages: [], stream: null, sessionId: null, agentId: null };
+}
+
+// Нужен ли перечитывании истории открытой сессии после переподключения
+// (v1 этап 4 «Устойчивость»): телефон вернулся и показывает пропущенное,
+// пока был отключён. История берётся с сервера, а не из локального кэша.
+export function needsHistoryResync(view) {
+  return !!(view && view.sessionId);
 }
 
 // beginChat открывает новый запрос: добавляет сообщение пользователя
@@ -318,6 +338,7 @@ function startApp() {
         showScreen('chat');
         setStatus('подключено', 'ok');
         requestAgents();
+        resyncOpenSession(); // этап 4: показать пропущенное за время обрыва
         break;
       case 'auth.err': {
         const action = authErrAction(msg.error, store);
@@ -333,15 +354,18 @@ function startApp() {
       }
       case 'server.url':
       case 'tunnel.url': {
-        // Сервер сменил адрес (запуск туннеля) — переподключаемся по новому.
-        const url = normalizeServerInput(msg.url);
-        if (!url) break;
+        // Сервер сменил адрес (запущен туннель) — переподключаемся по новому.
+        // Если адрес не изменился, соединение не трогаем: сервер присылает
+        // tunnel.url при каждом подключении, и безусловное переподключение
+        // давало бы бесконечный луп (v1 этап 4 «Устойчивость»).
+        const res = resolveTunnelURL(state.rec ? state.rec.server : '', msg.url);
+        if (!res.reconnect) break;
         if (state.rec) {
-          state.rec = { ...state.rec, server: url };
+          state.rec = { ...state.rec, server: res.server };
           store.save(state.rec);
         }
-        setStatus('туннель: ' + url + ' — переподключение…');
-        connect(state.rec || { server: url, token: '' });
+        setStatus('туннель: ' + res.server + ' — переподключение…');
+        connect(state.rec || { server: res.server, token: '' });
         break;
       }
       case 'agents.list': {
@@ -467,10 +491,24 @@ function startApp() {
   }
 
   function openSession(sessionId, agentId) {
-    state.view = { ...state.view, sessionId, messages: [], stream: null };
+    state.view = { ...state.view, sessionId, agentId: agentId || null, messages: [], stream: null };
     renderMessages();
     send({ type: 'history.messages', req_id: nextReqId(), session_id: sessionId, agent: agentId });
     showScreen('chat');
+  }
+
+  // После переподключения: если сессия была открыта, перечитываем её историю
+  // с сервера — сообщения, пришедшие во время обрыва, появятся в чате
+  // (v1 этап 4 «Устойчивость»: «телефон заново открывает сессию и показывает
+  // пропущенное»).
+  function resyncOpenSession() {
+    if (!needsHistoryResync(state.view)) return;
+    send({
+      type: 'history.messages',
+      req_id: nextReqId(),
+      session_id: state.view.sessionId,
+      agent: state.view.agentId || '',
+    });
   }
 
   // --- форма сопряжения ---
@@ -547,7 +585,9 @@ function startApp() {
     $('chat-err').hidden = true;
     state.reqSeq += 1;
     const reqId = 'c' + state.reqSeq;
-    state.view = beginChat(state.view, reqId, text);
+    // Агент запоминается в представлении: нужен, чтобы после переподключения
+    // перечитать историю с агента (транскрипт Hermes), а не из стора (этап 4).
+    state.view = { ...beginChat(state.view, reqId, text), agentId: agent };
     $('chat-input').value = '';
     renderMessages();
     send({ type: 'chat.send', req_id: reqId, agent, session_id: state.view.sessionId || '', text });

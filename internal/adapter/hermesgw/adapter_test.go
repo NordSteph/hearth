@@ -3,6 +3,7 @@ package hermesgw
 import (
 	"context"
 	"errors"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -328,6 +329,49 @@ func TestAdapterChatExistingSessionResumes(t *testing.T) {
 	}
 	if resume.Params["session_id"] != "local-old" {
 		t.Errorf("resume params = %+v", resume.Params)
+	}
+}
+
+// TestAdapterChatCloseDoesNotNotifyGateway — v1 этап 4 «Устойчивость»:
+// отключение клиента (блокировка телефона) не должно останавливать задачу
+// агента. Закрытие чат-стрима — чисто локальная операция: gateway не
+// получает ни одного cancel/interrupt-RPC, уже принятый prompt.submit
+// продолжает выполняться на стороне Hermes, а результат после
+// переподключения виден через session.transcript.
+func TestAdapterChatCloseDoesNotNotifyGateway(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.create", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": "local-long"}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-L", "status": "queued"}, nil
+	})
+	// Задача ещё исполняется: gateway отдал дельты, но complete не присылал.
+	g.setAfterSubmit(
+		deltaEvent("local-long", "adm-L", "часть1 "),
+		deltaEvent("local-long", "adm-L", "часть2"),
+	)
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{Text: "очень долгая задача"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Клиент прочитал первую дельту и «телефон отключился»: стрим закрыт.
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stream.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// После закрытия Recv возвращает io.EOF — стрим завершён.
+	if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+		t.Fatalf("Recv после Close = %v, want io.EOF", err)
+	}
+	// Gateway получил только session.create и prompt.submit: никаких
+	// cancel/interrupt/stop-RPC — задача на стороне агента не прервана.
+	methods := g.rec.methods()
+	if len(methods) != 2 || methods[0] != "session.create" || methods[1] != "prompt.submit" {
+		t.Errorf("RPC gateway после закрытия стрима = %v, want [session.create prompt.submit]", methods)
 	}
 }
 
