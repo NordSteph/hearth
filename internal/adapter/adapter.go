@@ -10,10 +10,28 @@ import (
 // Chunk is one piece of an agent's reply. Done optionally marks the final
 // chunk; the universal end-of-reply signal is the io.EOF returned by
 // Stream.Recv — consumers must treat EOF as terminal even when an adapter
-// never sets Done.
+// never sets Done. Control is non-nil for gateway control events (approval
+// or clarify prompts, Hearth v1 stage 5); such chunks carry no text.
 type Chunk struct {
-	Text string
-	Done bool
+	Text    string
+	Done    bool
+	Control *ControlEvent
+}
+
+// ControlEvent is an approval or clarification prompt published by the
+// agent gateway during a turn (Hearth v1, stage 5). Kind is one of
+// "approval.request", "approval.settled", "clarify.request",
+// "clarify.settled". Generation is the gateway's execution_generation and
+// must be echoed back when responding to a request.
+type ControlEvent struct {
+	Kind        string
+	PromptID    string
+	Generation  int
+	Command     string   // approval.request: the command awaiting approval
+	Description string   // approval.request: human-readable description
+	Question    string   // clarify.request: the agent's question
+	Choices     []string // approval.request: allowed choices; clarify.request: offered options
+	MultiSelect bool     // clarify.request
 }
 
 // Stream is a pull-based response stream. Recv blocks until the next chunk
@@ -72,4 +90,18 @@ type SessionCreator interface {
 // all messages, limit > 0 the most recent ones.
 type HistoryAgent interface {
 	History(ctx context.Context, sessionID string, limit int) ([]Message, error)
+}
+
+// TaskControl is implemented by agents that support runtime control of a
+// running task (Hearth v1, stage 5): stopping the turn, and answering
+// approval / clarify prompts the agent published mid-turn. Generation is
+// the execution_generation carried by the corresponding ControlEvent.
+type TaskControl interface {
+	// InterruptTask stops the running turn of the session, if any.
+	InterruptTask(ctx context.Context, sessionID string) error
+	// RespondApproval answers a pending approval prompt with one of the
+	// choices published in the approval.request event.
+	RespondApproval(ctx context.Context, sessionID string, generation int, promptID, choice string) error
+	// RespondClarify answers a pending clarify prompt with a text answer.
+	RespondClarify(ctx context.Context, sessionID string, generation int, promptID, answer string) error
 }

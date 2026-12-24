@@ -489,6 +489,115 @@ func TestAdapterStatus(t *testing.T) {
 	}
 }
 
+func TestAdapterChatStreamForwardsControlEvents(t *testing.T) {
+	g := newGwServer()
+	g.responder("session.create", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"session_id": "local-ctl"}, nil
+	})
+	g.responder("prompt.submit", func(params map[string]any, ws *websocket.Conn) (any, error) {
+		return map[string]any{"admission_id": "adm-ctl", "status": "queued"}, nil
+	})
+	g.setAfterSubmit(
+		map[string]any{"type": "approval.request", "session_id": "local-ctl", "admission_id": "adm-ctl",
+			"payload": map[string]any{"kind": "approval", "prompt_id": "p-1", "execution_generation": 3,
+				"command": "rm file.txt", "description": "удалить файл", "choices": []any{"once", "deny"}}},
+		map[string]any{"type": "clarify.request", "session_id": "local-ctl", "admission_id": "adm-ctl",
+			"payload": map[string]any{"kind": "clarify", "prompt_id": "c-1", "execution_generation": 3,
+				"question": "Какой вариант?", "choices": []any{"A", "B"}, "multi_select": false}},
+		map[string]any{"type": "approval.settled", "session_id": "local-ctl", "admission_id": "adm-ctl",
+			"payload": map[string]any{"prompt_id": "p-1", "execution_generation": 3}},
+		map[string]any{"type": "clarify.settled", "session_id": "local-ctl", "admission_id": "adm-ctl",
+			"payload": map[string]any{"prompt_id": "c-1", "execution_generation": 3}},
+		deltaEvent("local-ctl", "adm-ctl", "готово"),
+		completeEvent("local-ctl", "adm-ctl", "completed"),
+	)
+	a := newTestAdapter(t, g)
+	stream, err := a.Chat(context.Background(), adapter.ChatRequest{Text: "сделай"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+
+	chunk, err := stream.Recv()
+	if err != nil {
+		t.Fatalf("approval.request: %v", err)
+	}
+	ce := chunk.Control
+	if ce == nil || ce.Kind != "approval.request" {
+		t.Fatalf("first chunk = %+v, want approval.request control", chunk)
+	}
+	if ce.PromptID != "p-1" || ce.Generation != 3 || ce.Command != "rm file.txt" ||
+		ce.Description != "удалить файл" || len(ce.Choices) != 2 || ce.Choices[0] != "once" || ce.Choices[1] != "deny" {
+		t.Errorf("control = %+v", ce)
+	}
+
+	chunk, err = stream.Recv()
+	if err != nil {
+		t.Fatalf("clarify.request: %v", err)
+	}
+	ce = chunk.Control
+	if ce == nil || ce.Kind != "clarify.request" || ce.PromptID != "c-1" || ce.Question != "Какой вариант?" ||
+		len(ce.Choices) != 2 || ce.MultiSelect {
+		t.Errorf("clarify control = %+v", ce)
+	}
+
+	chunk, err = stream.Recv()
+	if err != nil {
+		t.Fatalf("approval.settled: %v", err)
+	}
+	if chunk.Control == nil || chunk.Control.Kind != "approval.settled" || chunk.Control.PromptID != "p-1" {
+		t.Errorf("settled = %+v", chunk.Control)
+	}
+
+	chunk, err = stream.Recv()
+	if err != nil {
+		t.Fatalf("clarify.settled: %v", err)
+	}
+	if chunk.Control == nil || chunk.Control.Kind != "clarify.settled" || chunk.Control.PromptID != "c-1" {
+		t.Errorf("settled = %+v", chunk.Control)
+	}
+
+	if got := drain(t, stream); got != "готово" {
+		t.Errorf("text after controls = %q, want готово", got)
+	}
+}
+
+func TestAdapterTaskControlRPCs(t *testing.T) {
+	g := newGwServer()
+	a := newTestAdapter(t, g)
+
+	if err := a.InterruptTask(context.Background(), "local-x"); err != nil {
+		t.Fatal(err)
+	}
+	call, ok := g.rec.find("session.interrupt")
+	if !ok {
+		t.Fatal("session.interrupt not called")
+	}
+	if call.Params["session_id"] != "local-x" {
+		t.Errorf("interrupt params = %v", call.Params)
+	}
+
+	if err := a.RespondApproval(context.Background(), "local-x", 7, "p-9", "once"); err != nil {
+		t.Fatal(err)
+	}
+	call, _ = g.rec.find("approval.respond")
+	if len(call.Params) != 4 || call.Params["session_id"] != "local-x" ||
+		call.Params["execution_generation"] != float64(7) ||
+		call.Params["prompt_id"] != "p-9" || call.Params["choice"] != "once" {
+		t.Errorf("approval.respond params = %v (gateway demands exactly these 4 keys)", call.Params)
+	}
+
+	if err := a.RespondClarify(context.Background(), "local-x", 8, "c-9", " ответ"); err != nil {
+		t.Fatal(err)
+	}
+	call, _ = g.rec.find("clarify.respond")
+	if len(call.Params) != 4 || call.Params["answer"] != " ответ" ||
+		call.Params["execution_generation"] != float64(8) {
+		t.Errorf("clarify.respond params = %v", call.Params)
+	}
+}
+
 var _ adapter.Agent = (*Adapter)(nil)
 var _ adapter.SessionCreator = (*Adapter)(nil)
 var _ adapter.HistoryAgent = (*Adapter)(nil)
+var _ adapter.TaskControl = (*Adapter)(nil)

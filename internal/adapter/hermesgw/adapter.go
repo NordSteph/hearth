@@ -268,6 +268,47 @@ func (a *Adapter) Chat(ctx context.Context, req adapter.ChatRequest) (adapter.St
 	}, nil
 }
 
+// InterruptTask implements adapter.TaskControl: the gateway RPC
+// session.interrupt stops the running turn (Hearth v1, stage 5).
+func (a *Adapter) InterruptTask(ctx context.Context, sessionID string) error {
+	if _, err := a.client.Call(ctx, "session.interrupt", map[string]any{
+		"session_id": sessionID,
+	}); err != nil {
+		return fmt.Errorf("hermesgw: interrupt %s: %w", sessionID, err)
+	}
+	return nil
+}
+
+// RespondApproval implements adapter.TaskControl: the gateway RPC
+// approval.respond. The gateway demands exactly the four parameter keys
+// below (session_controls.respond), the choice must be one the pending
+// approval.request offered.
+func (a *Adapter) RespondApproval(ctx context.Context, sessionID string, generation int, promptID, choice string) error {
+	if _, err := a.client.Call(ctx, "approval.respond", map[string]any{
+		"session_id":           sessionID,
+		"execution_generation": generation,
+		"prompt_id":            promptID,
+		"choice":               choice,
+	}); err != nil {
+		return fmt.Errorf("hermesgw: approval.respond %s/%s: %w", sessionID, promptID, err)
+	}
+	return nil
+}
+
+// RespondClarify implements adapter.TaskControl: the gateway RPC
+// clarify.respond. An empty answer is the gateway's documented skip.
+func (a *Adapter) RespondClarify(ctx context.Context, sessionID string, generation int, promptID, answer string) error {
+	if _, err := a.client.Call(ctx, "clarify.respond", map[string]any{
+		"session_id":           sessionID,
+		"execution_generation": generation,
+		"prompt_id":            promptID,
+		"answer":               answer,
+	}); err != nil {
+		return fmt.Errorf("hermesgw: clarify.respond %s/%s: %w", sessionID, promptID, err)
+	}
+	return nil
+}
+
 // chatStream adapts gateway events to adapter.Stream.
 type chatStream struct {
 	sub         *Subscription
@@ -361,6 +402,51 @@ func (s *chatStream) Recv() (adapter.Chunk, error) {
 				msg = "unknown error"
 			}
 			return adapter.Chunk{}, fmt.Errorf("hermesgw: session error: %s", msg)
+		case "approval.request":
+			var p struct {
+				PromptID            string   `json:"prompt_id"`
+				ExecutionGeneration int      `json:"execution_generation"`
+				Command             string   `json:"command"`
+				Description         string   `json:"description"`
+				Choices             []string `json:"choices"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			return adapter.Chunk{Control: &adapter.ControlEvent{
+				Kind:        "approval.request",
+				PromptID:    p.PromptID,
+				Generation:  p.ExecutionGeneration,
+				Command:     p.Command,
+				Description: p.Description,
+				Choices:     p.Choices,
+			}}, nil
+		case "clarify.request":
+			var p struct {
+				PromptID            string   `json:"prompt_id"`
+				ExecutionGeneration int      `json:"execution_generation"`
+				Question            string   `json:"question"`
+				Choices             []string `json:"choices"`
+				MultiSelect         bool     `json:"multi_select"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			return adapter.Chunk{Control: &adapter.ControlEvent{
+				Kind:        "clarify.request",
+				PromptID:    p.PromptID,
+				Generation:  p.ExecutionGeneration,
+				Question:    p.Question,
+				Choices:     p.Choices,
+				MultiSelect: p.MultiSelect,
+			}}, nil
+		case "approval.settled", "clarify.settled":
+			var p struct {
+				PromptID            string `json:"prompt_id"`
+				ExecutionGeneration int    `json:"execution_generation"`
+			}
+			_ = json.Unmarshal(ev.Payload, &p)
+			return adapter.Chunk{Control: &adapter.ControlEvent{
+				Kind:       ev.Type,
+				PromptID:   p.PromptID,
+				Generation: p.ExecutionGeneration,
+			}}, nil
 		default:
 			// message.start, thinking.delta, agent.step, session.usage,
 			// sessions.changed — not chat text; skip.
